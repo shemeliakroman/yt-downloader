@@ -1,5 +1,6 @@
-"""YT Downloader — скачування відео/аудіо з YouTube по посиланню."""
+"""YT Downloader — download video/audio from YouTube by link."""
 import ctypes
+from ctypes import wintypes
 import io
 import json
 import os
@@ -11,21 +12,30 @@ import sys
 import threading
 import time
 import urllib.request
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
+if os.name == "nt":
+    import winsound
+
+import i18n
+from i18n import LANGS, detect_lang, get_lang, set_lang, t
+
 APP_NAME = "YT Downloader"
-APP_VERSION = "2.0"
+APP_VERSION = "2.1.0"
+REPO = "shemeliakroman/yt-downloader"
+KOFI_URL = "https://ko-fi.com/romashka12"
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "YTDownloader"
 APP_DIR.mkdir(parents=True, exist_ok=True)
-PYZ = APP_DIR / "yt-dlp.pyz"          # оновлена версія yt-dlp (качається самою програмою)
+PYZ = APP_DIR / "yt-dlp.pyz"
 SETTINGS_FILE = APP_DIR / "settings.json"
 FROZEN = getattr(sys, "frozen", False)
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def _import_ytdlp():
-    """Якщо є свіжіший yt-dlp.pyz — використовуємо його, інакше вбудований."""
+    """Use updated yt-dlp.pyz if available, otherwise bundled yt-dlp."""
     if PYZ.exists():
         sys.path.insert(0, str(PYZ))
         try:
@@ -47,27 +57,43 @@ from PIL import Image, ImageDraw  # noqa: E402
 
 YTDLP_VERSION = yt_dlp.version.__version__
 
-# ---------------------------------------------------------------- константи UI
+# ---------------------------------------------------------------- UI constants
 VIDEO_FORMATS = ["MP4", "MKV", "WEBM"]
 AUDIO_FORMATS = ["MP3", "M4A", "OPUS", "FLAC", "WAV"]
-VIDEO_Q = {"Найкраща": None, "4K · 2160p": 2160, "2K · 1440p": 1440, "Full HD · 1080p": 1080,
-           "HD · 720p": 720, "480p": 480, "360p": 360}
-AUDIO_Q = {"Найкраща": "0", "320 kbps": "320K", "256 kbps": "256K", "192 kbps": "192K", "128 kbps": "128K"}
+VIDEO_Q_IDS = ["best", 2160, 1440, 1080, 720, 480, 360]
+VIDEO_Q_TEXT = {
+    2160: "4K · 2160p",
+    1440: "2K · 1440p",
+    1080: "Full HD · 1080p",
+    720: "HD · 720p",
+    480: "480p",
+    360: "360p",
+}
+AUDIO_Q_IDS = ["best", "320", "256", "192", "128"]
 
 ACCENT, ACCENT_HOVER = "#e5383b", "#b81d24"
+KOFI_COLOR, KOFI_HOVER = "#FF5E5B", "#e04946"
 BG, CARD, CARD2, MUTED = "#141418", "#1e1e24", "#2a2a32", "#8b8b99"
 FONT = "Segoe UI"
 
 DEFAULTS = {
     "folder": str(Path.home() / "Downloads"),
-    "mode": "Відео", "vformat": "MP4", "aformat": "MP3",
-    "vquality": "Найкраща", "aquality": "Найкраща",
-    "thumb": True, "subs": False, "playlist": False, "compat": False,
+    "mode": "video",
+    "vformat": "MP4",
+    "aformat": "MP3",
+    "vquality": "best",
+    "aquality": "best",
+    "thumb": True,
+    "subs": False,
+    "playlist": False,
+    "compat": False,
     "last_update_check": 0,
+    "lang": None,
+    "downloads": 0,
 }
 
 
-# ---------------------------------------------------------------- утиліти
+# ---------------------------------------------------------------- helpers
 def resource(name):
     return Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / name
 
@@ -95,6 +121,8 @@ def find_tool(name, winget_glob):
 
 
 def find_ffmpeg():
+    if os.environ.get("YTD_NO_FFMPEG") == "1":
+        return None
     return find_tool("ffmpeg", "*FFmpeg*/**/bin/ffmpeg.exe")
 
 
@@ -105,9 +133,31 @@ def find_deno():
 def load_settings():
     s = dict(DEFAULTS)
     try:
-        s.update(json.loads(SETTINGS_FILE.read_text("utf-8")))
+        raw = json.loads(SETTINGS_FILE.read_text("utf-8"))
+        if isinstance(raw, dict):
+            s.update(raw)
     except Exception:
         pass
+    # Migrate v2.0 Ukrainian string values to internal IDs
+    if s.get("mode") not in ("video", "audio"):
+        s["mode"] = "audio" if s.get("mode") == "Аудіо" else "video"
+    vq = s.get("vquality")
+    if isinstance(vq, str) and vq.isdigit() and int(vq) in VIDEO_Q_IDS:
+        s["vquality"] = int(vq)
+    elif vq not in VIDEO_Q_IDS:
+        s["vquality"] = "best"
+    aq = str(s.get("aquality"))
+    s["aquality"] = aq if aq in AUDIO_Q_IDS else "best"
+    if s.get("vformat") not in VIDEO_FORMATS:
+        s["vformat"] = "MP4"
+    if s.get("aformat") not in AUDIO_FORMATS:
+        s["aformat"] = "MP3"
+    if s.get("lang") not in LANGS:
+        s["lang"] = None
+    try:
+        s["downloads"] = int(s.get("downloads") or 0)
+    except Exception:
+        s["downloads"] = 0
     return s
 
 
@@ -121,11 +171,12 @@ def save_settings(s):
 def fmt_bytes(n):
     if not n:
         return "?"
-    for unit in ("Б", "КБ", "МБ", "ГБ"):
+    units = t("units").split(",")
+    for unit in units[:-1]:
         if n < 1024:
-            return f"{n:.0f} {unit}" if unit in ("Б", "КБ") else f"{n:.1f} {unit}"
+            return f"{n:.0f} {unit}" if unit in units[:2] else f"{n:.1f} {unit}"
         n /= 1024
-    return f"{n:.2f} ТБ"
+    return f"{n:.2f} {units[-1]}"
 
 
 def fmt_time(sec):
@@ -150,6 +201,14 @@ def looks_like_url(text):
     return bool(re.match(r"^\s*(https?://)?([\w-]+\.)+[\w-]+/\S+", text or ""))
 
 
+def parse_urls(text):
+    text = (text or "").strip()
+    urls = re.findall(r"https?://\S+", text)
+    if urls:
+        return urls
+    return [text] if looks_like_url(text) else []
+
+
 def rounded(img, radius):
     mask = Image.new("L", img.size, 0)
     ImageDraw.Draw(mask).rounded_rectangle([0, 0, img.size[0] - 1, img.size[1] - 1], radius=radius, fill=255)
@@ -158,8 +217,80 @@ def rounded(img, radius):
     return img
 
 
+def friendly_error(msg):
+    raw = str(msg or "")
+    low = raw.lower()
+    rules = (
+        (("private video",), "err_private"),
+        (("confirm your age", "age-restricted"), "err_age"),
+        (("not a bot",), "err_bot"),
+        (("not available in your country", "geo"), "err_geo"),
+        (("video unavailable", "video is unavailable"), "err_unavailable"),
+        (("unsupported url", "is not a valid url"), "err_url"),
+        (("http error 403",), "err_403"),
+        (("getaddrinfo", "timed out", "connection", "network is unreachable"), "err_network"),
+        (("live event will begin", "premieres in"), "err_upcoming"),
+    )
+    for needles, key in rules:
+        if any(n in low for n in needles):
+            return f"{t(key)}\n\n{t('details')}: {raw[:800]}"
+    return raw[:1500]
+
+
+def _flash_window(hwnd):
+    if os.name != "nt":
+        return
+    try:
+        class FLASHWINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.UINT),
+                ("hwnd", wintypes.HWND),
+                ("dwFlags", wintypes.DWORD),
+                ("uCount", wintypes.UINT),
+                ("dwTimeout", wintypes.DWORD),
+            ]
+
+        info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x03 | 0x0C, 5, 0)
+        ctypes.windll.user32.FlashWindowEx(ctypes.byref(info))
+    except Exception:
+        pass
+
+
+def _collect_paths(info):
+    """Collect final file paths and failure count from yt-dlp extract_info result."""
+    paths = []
+    failed = 0
+    if not info:
+        return paths, 1
+    if info.get("_type") in ("playlist", "multi_video"):
+        for entry in info.get("entries") or []:
+            if entry is None:
+                failed += 1
+                continue
+            if entry.get("_type") in ("playlist", "multi_video"):
+                ep, ef = _collect_paths(entry)
+                paths.extend(ep)
+                failed += ef
+                continue
+            reqs = entry.get("requested_downloads") or []
+            fp = reqs[-1].get("filepath") if reqs else entry.get("filepath")
+            if fp:
+                paths.append(fp)
+            else:
+                failed += 1
+    else:
+        reqs = info.get("requested_downloads") or []
+        for d in reqs:
+            if d.get("filepath"):
+                paths.append(d["filepath"])
+        if not paths and info.get("filepath"):
+            paths.append(info["filepath"])
+    return paths, failed
+
+
 class Logger:
-    """Ловить помилки yt-dlp, щоб показати їх користувачу."""
+    """Captures yt-dlp errors to show to the user."""
+
     def __init__(self):
         self.errors = []
 
@@ -176,11 +307,20 @@ class Logger:
         self.errors.append(re.sub(r"^ERROR:\s*", "", str(msg)))
 
 
-# ---------------------------------------------------------------- програма
+# ---------------------------------------------------------------- app
 class App(ctk.CTk):
     def __init__(self):
         super().__init__(fg_color=BG)
+        self._autotest = os.environ.get("YTD_AUTOTEST")
+        self._autotest_done = False
+
         self.s = load_settings()
+        lang = self.s["lang"] or detect_lang()
+        self.s["lang"] = lang
+        set_lang(lang)
+        if not self._autotest:
+            save_settings(self.s)
+
         self.ffmpeg, self.deno = find_ffmpeg(), find_deno()
         self.msgs = queue.Queue()
         self.busy = False
@@ -188,12 +328,17 @@ class App(ctk.CTk):
         self.preview_token = 0
         self.preview_after = None
         self.last_file = None
+        self.last_folder = self.s["folder"]
         self.part_files = set()
         self.thumb_img = None
+        self.url_prefix = ""
+        self.upd_state = ("idle", YTDLP_VERSION)
+        self.app_update = None  # (tag, html_url)
+        self.show_btn_visible = False
 
         self.title(APP_NAME)
-        self.geometry("620x740")
-        self.minsize(560, 720)
+        self.geometry("640x705")
+        self.minsize(600, 695)
         try:
             self.iconbitmap(str(resource("icon.ico")))
         except Exception:
@@ -205,184 +350,280 @@ class App(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<FocusIn>", self._on_focus)
         self.after(100, self._poll)
-        self.after(400, self._clipboard_autofill)
-        self.after(1500, self._auto_update_check)
-        self._autotest = os.environ.get("YTD_AUTOTEST")  # url|папка|файл-результату
-        if self._autotest:
-            url, folder, _ = self._autotest.split("|")
-            self._finished_actions = lambda f: None
-            self._save = lambda *a: None  # тест не чіпає налаштування користувача
-            self.url_var.set(url)
-            self.folder_var.set(folder)
-            self.after(1000, self.start)
 
-    # ------------------------------------------------------------ побудова UI
+        if self._autotest:
+            self._save = lambda *a: None
+            self._finished_actions = lambda *a: None
+            parts = self._autotest.split("|")
+            url, folder = parts[0], parts[1]
+            if len(parts) >= 5:
+                self.mode_var.set(self.mode_id_to_lbl[parts[3]])
+                self._apply_mode(save=False)
+                self.fmt_var.set(parts[4])
+                self._on_fmt(save=False)
+            self.folder_var.set(folder)
+            self.url_var.set(url)
+            self.after(900, self.start)
+        else:
+            self.after(400, self._clipboard_autofill)
+            self.after(1500, self._auto_update_check)
+            self.after(1200, self._check_app_update)
+
+    # ------------------------------------------------------------ UI helpers
     def _font(self, size=13, weight="normal"):
         return ctk.CTkFont(FONT, size, weight)
 
-    def _card(self, row, pady=(0, 10)):
+    def _card(self, row, pady=(0, 8)):
         f = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14)
         f.grid(row=row, column=0, sticky="ew", padx=18, pady=pady)
         return f
 
+    def _q_maps(self, video):
+        if video:
+            ids = VIDEO_Q_IDS
+            labels = [t("best") if i == "best" else VIDEO_Q_TEXT[i] for i in ids]
+        else:
+            ids = AUDIO_Q_IDS
+            labels = [t("best") if i == "best" else f"{i} kbps" for i in ids]
+        return dict(zip(ids, labels)), dict(zip(labels, ids)), labels
+
     def _build(self):
         self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(7, weight=1)
 
-        # --- шапка
+        self.mode_id_to_lbl = {"video": t("mode_video"), "audio": t("mode_audio")}
+        self.mode_lbl_to_id = {v: k for k, v in self.mode_id_to_lbl.items()}
+        self.lang_lbl_to_code = {v: k for k, v in LANGS.items()}
+
+        # --- header
         head = ctk.CTkFrame(self, fg_color="transparent")
-        head.grid(row=0, column=0, sticky="ew", padx=18, pady=(16, 12))
+        head.grid(row=0, column=0, sticky="ew", padx=18, pady=(12, 8))
+        head.grid_columnconfigure(1, weight=1)
         try:
-            logo = ctk.CTkImage(Image.open(resource("icon.png")), size=(38, 38))
-            ctk.CTkLabel(head, image=logo, text="").pack(side="left")
+            self._logo = ctk.CTkImage(Image.open(resource("icon.png")), size=(38, 38))
+            ctk.CTkLabel(head, image=self._logo, text="").grid(row=0, column=0, padx=(0, 10))
         except Exception:
             pass
         tbox = ctk.CTkFrame(head, fg_color="transparent")
-        tbox.pack(side="left", padx=10)
+        tbox.grid(row=0, column=1, sticky="w")
         ctk.CTkLabel(tbox, text=APP_NAME, font=self._font(20, "bold")).pack(anchor="w")
-        ctk.CTkLabel(tbox, text="Відео та музика з YouTube в один клік", font=self._font(12),
-                     text_color=MUTED).pack(anchor="w")
+        ctk.CTkLabel(tbox, text=t("subtitle"), font=self._font(12), text_color=MUTED).pack(anchor="w")
 
-        # --- посилання
+        rbox = ctk.CTkFrame(head, fg_color="transparent")
+        rbox.grid(row=0, column=2, sticky="e")
+        self.lang_var = ctk.StringVar(value=LANGS[get_lang()])
+        self.lang_menu = ctk.CTkOptionMenu(
+            rbox, variable=self.lang_var, values=list(LANGS.values()),
+            width=116, height=30, corner_radius=8,
+            fg_color=CARD, button_color=CARD2, button_hover_color="#3a3a44",
+            dropdown_fg_color=CARD2, dropdown_hover_color="#3a3a44",
+            font=self._font(12), dropdown_font=self._font(12),
+            dynamic_resizing=False, command=self._change_lang,
+        )
+        self.lang_menu.pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            rbox, text=t("support"), width=108, height=30, corner_radius=8,
+            fg_color=KOFI_COLOR, hover_color=KOFI_HOVER, text_color="#ffffff",
+            font=self._font(12, "bold"), command=lambda: webbrowser.open(KOFI_URL),
+        ).pack(side="left")
+
+        # --- url input
         c = self._card(1)
         c.grid_columnconfigure(0, weight=1)
         self.url_var = ctk.StringVar()
-        self.url_entry = ctk.CTkEntry(c, textvariable=self.url_var, height=40, corner_radius=10,
-                                      placeholder_text="Встав посилання на відео або плейлист…",
-                                      font=self._font(13), fg_color=CARD2, border_width=0)
-        self.url_entry.grid(row=0, column=0, sticky="ew", padx=(12, 6), pady=12)
+        self.url_entry = ctk.CTkEntry(
+            c, textvariable=self.url_var, height=40, corner_radius=10,
+            placeholder_text=t("url_placeholder"), font=self._font(13),
+            fg_color=CARD2, border_width=0,
+        )
+        self.url_entry.grid(row=0, column=0, sticky="ew", padx=(12, 6), pady=10)
         self.url_entry.bind("<Return>", lambda e: self.start())
-        ctk.CTkButton(c, text="Вставити", width=90, height=40, corner_radius=10, fg_color=CARD2,
-                      hover_color="#3a3a44", font=self._font(13), command=self.paste
-                      ).grid(row=0, column=1, padx=(0, 6))
-        ctk.CTkButton(c, text="✕", width=40, height=40, corner_radius=10, fg_color=CARD2,
-                      hover_color="#3a3a44", command=self.clear_url).grid(row=0, column=2, padx=(0, 12))
+        ctk.CTkButton(
+            c, text=t("paste"), width=92, height=40, corner_radius=10, fg_color=CARD2,
+            hover_color="#3a3a44", font=self._font(13), command=self.paste,
+        ).grid(row=0, column=1, padx=(0, 6))
+        ctk.CTkButton(
+            c, text="✕", width=40, height=40, corner_radius=10, fg_color=CARD2,
+            hover_color="#3a3a44", command=self.clear_url,
+        ).grid(row=0, column=2, padx=(0, 12))
         self.url_var.trace_add("write", lambda *a: self._schedule_preview())
 
-        # --- прев'ю
+        # --- preview
         self.prev = self._card(2)
         self.prev.grid_columnconfigure(1, weight=1)
-        self.thumb_lbl = ctk.CTkLabel(self.prev, text="", width=160, height=90, fg_color=CARD2,
-                                      corner_radius=10)
-        self.thumb_lbl.grid(row=0, column=0, rowspan=2, padx=12, pady=12)
-        self.p_title = ctk.CTkLabel(self.prev, text="Тут з'явиться інформація про відео", anchor="w",
-                                    justify="left", wraplength=360, font=self._font(14, "bold"))
-        self.p_title.grid(row=0, column=1, sticky="sw", padx=(0, 12), pady=(14, 0))
-        self.p_meta = ctk.CTkLabel(self.prev, text="Скопіюй посилання — воно підхопиться саме",
-                                   anchor="w", justify="left", font=self._font(12), text_color=MUTED)
-        self.p_meta.grid(row=1, column=1, sticky="nw", padx=(0, 12), pady=(2, 14))
+        self.thumb_lbl = ctk.CTkLabel(
+            self.prev, text="", width=160, height=90, fg_color=CARD2, corner_radius=10,
+        )
+        self.thumb_lbl.grid(row=0, column=0, rowspan=2, padx=12, pady=10)
+        self.p_title = ctk.CTkLabel(
+            self.prev, text=t("preview_title"), anchor="w", justify="left",
+            wraplength=390, font=self._font(14, "bold"),
+        )
+        self.p_title.grid(row=0, column=1, sticky="sw", padx=(0, 12), pady=(10, 0))
+        self.p_meta = ctk.CTkLabel(
+            self.prev, text=t("preview_meta"), anchor="w", justify="left",
+            wraplength=390, font=self._font(12), text_color=MUTED,
+        )
+        self.p_meta.grid(row=1, column=1, sticky="nw", padx=(0, 12), pady=(2, 10))
 
-        # --- налаштування
+        # --- options
         o = self._card(3)
         o.grid_columnconfigure(1, weight=1)
         lbl = dict(font=self._font(13), text_color=MUTED, anchor="w")
-        menu = dict(height=34, corner_radius=8, fg_color=CARD2, button_color=CARD2,
-                    button_hover_color="#3a3a44", dropdown_fg_color=CARD2, dropdown_hover_color="#3a3a44",
-                    font=self._font(13), dropdown_font=self._font(13), dynamic_resizing=False)
+        menu = dict(
+            height=34, corner_radius=8, fg_color=CARD2, button_color=CARD2,
+            button_hover_color="#3a3a44", dropdown_fg_color=CARD2, dropdown_hover_color="#3a3a44",
+            font=self._font(13), dropdown_font=self._font(13), dynamic_resizing=False,
+        )
 
-        ctk.CTkLabel(o, text="Що качати", **lbl).grid(row=0, column=0, sticky="w", padx=14, pady=(14, 6))
-        self.mode_var = ctk.StringVar(value=self.s["mode"])
-        ctk.CTkSegmentedButton(o, values=["Відео", "Аудіо"], variable=self.mode_var, height=34,
-                               font=self._font(13, "bold"), selected_color=ACCENT,
-                               selected_hover_color=ACCENT_HOVER, unselected_color=CARD2,
-                               unselected_hover_color="#3a3a44", fg_color=CARD2,
-                               command=lambda v: self._apply_mode()
-                               ).grid(row=0, column=1, sticky="ew", padx=(0, 14), pady=(14, 6))
+        ctk.CTkLabel(o, text=t("what"), **lbl).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 5))
+        self.mode_var = ctk.StringVar(value=self.mode_id_to_lbl[self.s["mode"]])
+        ctk.CTkSegmentedButton(
+            o, values=list(self.mode_id_to_lbl.values()), variable=self.mode_var, height=34,
+            font=self._font(13, "bold"), selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+            unselected_color=CARD2, unselected_hover_color="#3a3a44", fg_color=CARD2,
+            command=lambda v: self._apply_mode(),
+        ).grid(row=0, column=1, sticky="ew", padx=(0, 14), pady=(10, 5))
 
-        ctk.CTkLabel(o, text="Формат", **lbl).grid(row=1, column=0, sticky="w", padx=14, pady=6)
+        ctk.CTkLabel(o, text=t("format"), **lbl).grid(row=1, column=0, sticky="w", padx=14, pady=5)
         self.fmt_var = ctk.StringVar()
         self.fmt_menu = ctk.CTkOptionMenu(o, variable=self.fmt_var, command=lambda v: self._on_fmt(), **menu)
-        self.fmt_menu.grid(row=1, column=1, sticky="ew", padx=(0, 14), pady=6)
+        self.fmt_menu.grid(row=1, column=1, sticky="ew", padx=(0, 14), pady=5)
 
-        ctk.CTkLabel(o, text="Якість", **lbl).grid(row=2, column=0, sticky="w", padx=14, pady=6)
+        ctk.CTkLabel(o, text=t("quality"), **lbl).grid(row=2, column=0, sticky="w", padx=14, pady=5)
         self.q_var = ctk.StringVar()
         self.q_menu = ctk.CTkOptionMenu(o, variable=self.q_var, command=lambda v: self._save(), **menu)
-        self.q_menu.grid(row=2, column=1, sticky="ew", padx=(0, 14), pady=6)
+        self.q_menu.grid(row=2, column=1, sticky="ew", padx=(0, 14), pady=5)
 
-        ctk.CTkLabel(o, text="Папка", **lbl).grid(row=3, column=0, sticky="w", padx=14, pady=6)
+        ctk.CTkLabel(o, text=t("folder"), **lbl).grid(row=3, column=0, sticky="w", padx=14, pady=5)
         fbox = ctk.CTkFrame(o, fg_color="transparent")
-        fbox.grid(row=3, column=1, sticky="ew", padx=(0, 14), pady=6)
+        fbox.grid(row=3, column=1, sticky="ew", padx=(0, 14), pady=5)
         fbox.grid_columnconfigure(0, weight=1)
         self.folder_var = ctk.StringVar(value=self.s["folder"])
-        ctk.CTkEntry(fbox, textvariable=self.folder_var, height=34, corner_radius=8, fg_color=CARD2,
-                     border_width=0, font=self._font(12)).grid(row=0, column=0, sticky="ew")
-        ctk.CTkButton(fbox, text="Змінити", width=78, height=34, corner_radius=8, fg_color=CARD2,
-                      hover_color="#3a3a44", font=self._font(12), command=self.pick_folder
-                      ).grid(row=0, column=1, padx=(6, 0))
-        ctk.CTkButton(fbox, text="📂", width=38, height=34, corner_radius=8, fg_color=CARD2,
-                      hover_color="#3a3a44", command=self.open_folder).grid(row=0, column=2, padx=(6, 0))
+        ctk.CTkEntry(
+            fbox, textvariable=self.folder_var, height=34, corner_radius=8,
+            fg_color=CARD2, border_width=0, font=self._font(12),
+        ).grid(row=0, column=0, sticky="ew")
+        ctk.CTkButton(
+            fbox, text=t("change"), width=82, height=34, corner_radius=8, fg_color=CARD2,
+            hover_color="#3a3a44", font=self._font(12), command=self.pick_folder,
+        ).grid(row=0, column=1, padx=(6, 0))
+        ctk.CTkButton(
+            fbox, text="📂", width=38, height=34, corner_radius=8, fg_color=CARD2,
+            hover_color="#3a3a44", command=self.open_folder,
+        ).grid(row=0, column=2, padx=(6, 0))
 
         chk = ctk.CTkFrame(o, fg_color="transparent")
-        chk.grid(row=4, column=0, columnspan=2, sticky="ew", padx=14, pady=(8, 14))
+        chk.grid(row=4, column=0, columnspan=2, sticky="ew", padx=14, pady=(6, 10))
         chk.grid_columnconfigure((0, 1), weight=1)
-        cb = dict(font=self._font(12), fg_color=ACCENT, hover_color=ACCENT_HOVER, corner_radius=6,
-                  border_width=2, checkbox_width=20, checkbox_height=20, command=self._save)
+        cb = dict(
+            font=self._font(12), fg_color=ACCENT, hover_color=ACCENT_HOVER, corner_radius=6,
+            border_width=2, checkbox_width=20, checkbox_height=20, command=self._save,
+        )
         self.thumb_var = ctk.BooleanVar(value=self.s["thumb"])
         self.subs_var = ctk.BooleanVar(value=self.s["subs"])
         self.pl_var = ctk.BooleanVar(value=self.s["playlist"])
         self.compat_var = ctk.BooleanVar(value=self.s["compat"])
-        self.cb_thumb = ctk.CTkCheckBox(chk, text="Обкладинка й теги", variable=self.thumb_var, **cb)
+        self.cb_thumb = ctk.CTkCheckBox(chk, text=t("thumb_tags"), variable=self.thumb_var, **cb)
         self.cb_thumb.grid(row=0, column=0, sticky="w", pady=4)
-        self.cb_subs = ctk.CTkCheckBox(chk, text="Субтитри (укр/англ)", variable=self.subs_var, **cb)
+        self.cb_subs = ctk.CTkCheckBox(chk, text=t("subs"), variable=self.subs_var, **cb)
         self.cb_subs.grid(row=0, column=1, sticky="w", pady=4)
-        ctk.CTkCheckBox(chk, text="Весь плейлист", variable=self.pl_var,
-                        **{**cb, "command": self._on_playlist_toggle}).grid(row=1, column=0, sticky="w", pady=4)
-        self.cb_compat = ctk.CTkCheckBox(chk, text="Сумісність (H.264, до 1080p)", variable=self.compat_var, **cb)
+        ctk.CTkCheckBox(
+            chk, text=t("playlist"), variable=self.pl_var,
+            **{**cb, "command": self._on_playlist_toggle},
+        ).grid(row=1, column=0, sticky="w", pady=4)
+        self.cb_compat = ctk.CTkCheckBox(chk, text=t("compat"), variable=self.compat_var, **cb)
         self.cb_compat.grid(row=1, column=1, sticky="w", pady=4)
 
-        # --- кнопка + прогрес
+        # --- action + progress
         act = ctk.CTkFrame(self, fg_color="transparent")
-        act.grid(row=4, column=0, sticky="ew", padx=18, pady=(4, 0))
+        act.grid(row=4, column=0, sticky="ew", padx=18, pady=(2, 0))
         act.grid_columnconfigure(0, weight=1)
-        self.dl_btn = ctk.CTkButton(act, text="↓   Скачати", height=48, corner_radius=12, fg_color=ACCENT,
-                                    hover_color=ACCENT_HOVER, font=self._font(16, "bold"), command=self.start)
+        self.dl_btn = ctk.CTkButton(
+            act, text=t("download"), height=46, corner_radius=12, fg_color=ACCENT,
+            hover_color=ACCENT_HOVER, font=self._font(16, "bold"), command=self.start,
+        )
         self.dl_btn.grid(row=0, column=0, sticky="ew")
-        self.cancel_btn = ctk.CTkButton(act, text="Стоп", width=90, height=48, corner_radius=12,
-                                        fg_color=CARD2, hover_color="#3a3a44", font=self._font(14),
-                                        command=self.cancel)
+        self.cancel_btn = ctk.CTkButton(
+            act, text=t("stop"), width=96, height=46, corner_radius=12,
+            fg_color=CARD2, hover_color="#3a3a44", font=self._font(14), command=self.cancel,
+        )
 
         self.bar = ctk.CTkProgressBar(self, height=8, corner_radius=4, progress_color=ACCENT, fg_color=CARD2)
-        self.bar.grid(row=5, column=0, sticky="ew", padx=18, pady=(14, 6))
+        self.bar.grid(row=5, column=0, sticky="ew", padx=18, pady=(10, 4))
         self._bar(0)
-        self.status = ctk.CTkLabel(self, text="Готово до роботи", anchor="w", font=self._font(12),
-                                   text_color=MUTED)
-        self.status.grid(row=6, column=0, sticky="ew", padx=20)
 
-        # --- футер
+        srow = ctk.CTkFrame(self, fg_color="transparent")
+        srow.grid(row=6, column=0, sticky="ew", padx=20)
+        srow.grid_columnconfigure(0, weight=1)
+        self.status = ctk.CTkLabel(
+            srow, text=t("ready"), anchor="w", justify="left", wraplength=440,
+            font=self._font(12), text_color=MUTED,
+        )
+        self.status.grid(row=0, column=0, sticky="w")
+        self.show_file_btn = ctk.CTkButton(
+            srow, text=t("show_file"), height=26, corner_radius=7, width=10,
+            fg_color=CARD2, hover_color="#3a3a44", font=self._font(11),
+            command=self._show_in_folder,
+        )
+        if self.show_btn_visible:
+            self.show_file_btn.grid(row=0, column=1, sticky="e", padx=(8, 0))
+
+        # --- footer
         foot = ctk.CTkFrame(self, fg_color="transparent")
-        foot.grid(row=7, column=0, sticky="sew", padx=18, pady=(8, 12))
-        self.grid_rowconfigure(7, weight=1)
+        foot.grid(row=7, column=0, sticky="sew", padx=18, pady=(4, 10))
         foot.grid_columnconfigure(0, weight=1)
         self.tools_lbl = ctk.CTkLabel(foot, text="", anchor="w", font=self._font(11), text_color=MUTED)
         self.tools_lbl.grid(row=0, column=0, sticky="w")
-        self.install_btn = ctk.CTkButton(foot, text="Встановити", width=90, height=24, corner_radius=6,
-                                         fg_color=ACCENT, hover_color=ACCENT_HOVER, font=self._font(11),
-                                         command=self.install_tools)
-        self.upd_btn = ctk.CTkButton(foot, text=f"yt-dlp {YTDLP_VERSION} · оновити", height=24, width=10,
-                                     corner_radius=6, fg_color="transparent", hover_color=CARD2,
-                                     text_color=MUTED, font=self._font(11),
-                                     command=lambda: self.update_ytdlp(manual=True))
-        self.upd_btn.grid(row=0, column=2, sticky="e")
+        self.install_btn = ctk.CTkButton(
+            foot, text=t("install"), width=90, height=24, corner_radius=6,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, font=self._font(11),
+            command=self.install_tools,
+        )
+        self.app_upd_btn = ctk.CTkButton(
+            foot, text="", height=24, width=10, corner_radius=6,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#ffffff",
+            font=self._font(11, "bold"),
+            command=lambda: self.app_update and webbrowser.open(self.app_update[1]),
+        )
+        self.upd_btn = ctk.CTkButton(
+            foot, text=t("upd_btn", v=YTDLP_VERSION), height=24, width=10,
+            corner_radius=6, fg_color="transparent", hover_color=CARD2,
+            text_color=MUTED, font=self._font(11),
+            command=lambda: self.update_ytdlp(manual=True),
+        )
+        self.upd_btn.grid(row=0, column=3, sticky="e")
 
-    # ------------------------------------------------------------ стан UI
-    def _apply_mode(self):
-        video = self.mode_var.get() == "Відео"
+        self.hints_lbl = ctk.CTkLabel(
+            foot, text="", anchor="w", justify="left", wraplength=580,
+            font=self._font(11), text_color="#f4a261",
+        )
+        self._render_upd_btn()
+        self._render_app_update()
+
+    # ------------------------------------------------------------ UI state
+    def _mode_id(self):
+        return self.mode_lbl_to_id.get(self.mode_var.get(), "video")
+
+    def _apply_mode(self, save=True):
+        video = self._mode_id() == "video"
         fmts = VIDEO_FORMATS if video else AUDIO_FORMATS
-        qs = list(VIDEO_Q if video else AUDIO_Q)
+        self._q_id_to_lbl, self._q_lbl_to_id, qs = self._q_maps(video)
         self.fmt_menu.configure(values=fmts)
         self.q_menu.configure(values=qs)
         f = self.s["vformat" if video else "aformat"]
         q = self.s["vquality" if video else "aquality"]
         self.fmt_var.set(f if f in fmts else fmts[0])
-        self.q_var.set(q if q in qs else qs[0])
-        self._on_fmt(save=False)
+        self.q_var.set(self._q_id_to_lbl.get(q, qs[0]))
+        self._on_fmt(save=save)
 
     def _on_fmt(self, save=True):
-        video = self.mode_var.get() == "Відео"
+        video = self._mode_id() == "video"
         f = self.fmt_var.get()
         lossless = f in ("FLAC", "WAV")
         self.q_menu.configure(state="disabled" if lossless else "normal")
         if lossless:
-            self.q_var.set("Найкраща")
+            self.q_var.set(t("best"))
         self.cb_subs.configure(state="normal" if video else "disabled")
         self.cb_compat.configure(state="normal" if video and f != "WEBM" else "disabled")
         self.cb_thumb.configure(state="disabled" if f in ("WEBM", "WAV") else "normal")
@@ -390,49 +631,119 @@ class App(ctk.CTk):
             self._save()
 
     def _save(self):
-        video = self.mode_var.get() == "Відео"
-        self.s.update(mode=self.mode_var.get(), folder=self.folder_var.get(),
-                      thumb=self.thumb_var.get(), subs=self.subs_var.get(),
-                      playlist=self.pl_var.get(), compat=self.compat_var.get())
+        mode = self._mode_id()
+        video = mode == "video"
+        self.s.update(
+            mode=mode,
+            folder=self.folder_var.get(),
+            thumb=self.thumb_var.get(),
+            subs=self.subs_var.get(),
+            playlist=self.pl_var.get(),
+            compat=self.compat_var.get(),
+            lang=get_lang(),
+        )
         self.s["vformat" if video else "aformat"] = self.fmt_var.get()
         if self.q_menu.cget("state") != "disabled":
-            self.s["vquality" if video else "aquality"] = self.q_var.get()
+            qid = self._q_lbl_to_id.get(self.q_var.get(), "best")
+            self.s["vquality" if video else "aquality"] = qid
         save_settings(self.s)
+
+    def _change_lang(self, name):
+        code = self.lang_lbl_to_code.get(name, "en")
+        if code == get_lang():
+            return
+        if self.busy:
+            self.lang_var.set(LANGS[get_lang()])
+            self._status(t("lang_busy"), "#f4a261")
+            return
+        self._save()
+        self.after(10, lambda: self._rebuild_lang(code))
+
+    def _rebuild_lang(self, code):
+        if self.busy:
+            return
+        if self.preview_after:
+            try:
+                self.after_cancel(self.preview_after)
+            except Exception:
+                pass
+            self.preview_after = None
+        url = self.url_var.get()
+        self.preview_token += 1
+        set_lang(code)
+        self.s["lang"] = code
+        if not self._autotest:
+            save_settings(self.s)
+        for w in self.winfo_children():
+            w.destroy()
+        self.thumb_img = None
+        self._build()
+        self._apply_mode(save=False)
+        self._refresh_tools()
+        if url.strip():
+            self.url_var.set(url)
 
     def _on_playlist_toggle(self):
         self._save()
         self._schedule_preview()
 
     def _refresh_tools(self):
-        ok = lambda v: "✓" if v else "✗"  # noqa: E731
-        self.tools_lbl.configure(text=f"ffmpeg {ok(self.ffmpeg)}   deno {ok(self.deno)}"
-                                      + ("" if self.ffmpeg and self.deno else "   — без них якість обмежена"))
-        if self.ffmpeg and self.deno:
-            self.install_btn.grid_forget()
+        ok = lambda v: "✓" if v else "✕"  # noqa: E731
+        self.tools_lbl.configure(text=f"FFmpeg {ok(self.ffmpeg)}   ·   Deno {ok(self.deno)}")
+        hints = []
+        if not self.ffmpeg:
+            hints.append(t("hint_ffmpeg"))
+        if not self.deno:
+            hints.append(t("hint_deno"))
+        if hints:
+            self.hints_lbl.configure(text=" · ".join(hints))
+            self.hints_lbl.grid(row=1, column=0, columnspan=4, sticky="w", pady=(3, 0))
+            self.install_btn.grid(row=0, column=1, padx=(8, 4))
         else:
-            self.install_btn.grid(row=0, column=1, padx=8)
+            self.hints_lbl.grid_forget()
+            self.install_btn.grid_forget()
+
+    def _render_upd_btn(self):
+        state, val = self.upd_state
+        if state == "checking":
+            self.upd_btn.configure(text=t("upd_checking"), state="disabled")
+        elif state == "latest":
+            self.upd_btn.configure(text=t("upd_latest", v=val or YTDLP_VERSION), state="normal")
+        elif state == "updated":
+            self.upd_btn.configure(text=t("upd_ready", v=val), state="normal")
+        else:
+            self.upd_btn.configure(text=t("upd_btn", v=YTDLP_VERSION), state="normal")
+
+    def _render_app_update(self):
+        if self.app_update:
+            tag, _ = self.app_update
+            self.app_upd_btn.configure(text=t("app_update", v=tag))
+            self.app_upd_btn.grid(row=0, column=2, padx=(4, 6))
+        else:
+            self.app_upd_btn.grid_forget()
 
     def _set_busy(self, busy):
         self.busy = busy
         if busy:
-            self.dl_btn.configure(state="disabled", text="Качаю…")
+            self.dl_btn.configure(state="disabled", text=t("downloading"))
             self.cancel_btn.grid(row=0, column=1, padx=(8, 0))
         else:
-            self.dl_btn.configure(state="normal", text="↓   Скачати")
+            self.dl_btn.configure(state="normal", text=t("download"))
             self.cancel_btn.grid_forget()
 
     def _bar(self, v):
-        # на нулі ховаємо «крапку», яку малює CTkProgressBar
         self.bar.configure(progress_color=ACCENT if v > 0.005 else CARD2)
         self.bar.set(v)
 
     def _status(self, text, color=MUTED):
         self.status.configure(text=text, text_color=color)
-        if getattr(self, "_autotest", None) and not self.busy and text[:1] in ("✅", "❌"):
-            Path(self._autotest.split("|")[2]).write_text(f"{text}\n{self.last_file}", "utf-8")
-            self.after(500, self.destroy)
+        if self._autotest and not self.busy and not self._autotest_done and text[:1] in ("✅", "⚠", "❌"):
+            self._autotest_done = True
+            out = self._autotest.split("|")[2]
+            Path(out).write_text(f"{text}\n{self.last_file or ''}", "utf-8")
+            self.after(400, self.destroy)
 
-    # ------------------------------------------------------------ дії
+    # ------------------------------------------------------------ actions
     def paste(self):
         try:
             self.url_var.set(self.clipboard_get().strip())
@@ -450,11 +761,11 @@ class App(ctk.CTk):
             clip = self.clipboard_get().strip()
         except Exception:
             return
-        if re.search(r"(youtube\.com|youtu\.be)/", clip) and looks_like_url(clip):
+        if re.search(r"(youtube\.com|youtu\.be)/", clip) and parse_urls(clip):
             self.url_var.set(clip)
 
     def _on_focus(self, event):
-        if event.widget is self:
+        if event.widget is self and not self._autotest:
             self._clipboard_autofill()
 
     def pick_folder(self):
@@ -465,20 +776,34 @@ class App(ctk.CTk):
 
     def open_folder(self):
         folder = self.folder_var.get()
-        os.makedirs(folder, exist_ok=True)
-        os.startfile(folder)
+        try:
+            os.makedirs(folder, exist_ok=True)
+            os.startfile(folder)
+        except OSError as e:
+            if not self._autotest:
+                messagebox.showerror(APP_NAME, t("cant_create_folder", err=e))
+
+    def _show_in_folder(self):
+        if self.last_file and os.path.exists(self.last_file):
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(self.last_file)])
+        elif self.last_folder and os.path.exists(self.last_folder):
+            os.startfile(self.last_folder)
 
     def _on_close(self):
-        self._save()
-        if self.busy and not messagebox.askyesno(APP_NAME, "Йде скачування. Точно закрити?"):
+        if not self._autotest:
+            self._save()
+        if self.busy and not messagebox.askyesno(APP_NAME, t("close_confirm")):
             return
         self.cancel_flag.set()
         self.destroy()
 
-    # ------------------------------------------------------------ прев'ю
+    # ------------------------------------------------------------ preview
     def _schedule_preview(self):
         if self.preview_after:
-            self.after_cancel(self.preview_after)
+            try:
+                self.after_cancel(self.preview_after)
+            except Exception:
+                pass
         self.preview_after = self.after(500, self._start_preview)
 
     def _base_opts(self):
@@ -488,16 +813,24 @@ class App(ctk.CTk):
         return o
 
     def _start_preview(self):
-        url = self.url_var.get().strip()
+        self.preview_after = None
+        urls = parse_urls(self.url_var.get())
         self.preview_token += 1
         token = self.preview_token
-        if not looks_like_url(url):
+        if not urls:
             self.thumb_lbl.configure(image=None)
             self.thumb_img = None
-            self.p_title.configure(text="Тут з'явиться інформація про відео")
-            self.p_meta.configure(text="Скопіюй посилання — воно підхопиться саме")
+            self.p_title.configure(text=t("preview_title"))
+            self.p_meta.configure(text=t("preview_meta"))
             return
-        self.p_title.configure(text="Шукаю відео…")
+        if len(urls) > 1:
+            self.thumb_lbl.configure(image=None)
+            self.thumb_img = None
+            self.p_title.configure(text=t("n_links", n=len(urls)))
+            self.p_meta.configure(text=t("one_by_one"))
+            return
+        url = urls[0]
+        self.p_title.configure(text=t("searching"))
         self.p_meta.configure(text=url[:70])
         threading.Thread(target=self._preview_worker, args=(url, token, self.pl_var.get()), daemon=True).start()
 
@@ -514,21 +847,22 @@ class App(ctk.CTk):
                 except Exception:
                     entries = []
                 n = info.get("playlist_count") or len(entries)
-                title = info.get("title") or "Плейлист"
-                meta = f"Плейлист · {n} відео" + (f" · {info['uploader']}" if info.get("uploader") else "")
+                title = info.get("title") or "Playlist"
+                meta = t("playlist_meta", n=n) + (f" · {info['uploader']}" if info.get("uploader") else "")
                 vid = entries[0].get("id") if entries else None
                 thumbs = info.get("thumbnails") or (entries[0].get("thumbnails") if entries else None) or []
             else:
-                title = info.get("title") or "Без назви"
+                title = info.get("title") or "Untitled"
                 parts = [info.get("uploader") or info.get("channel")]
                 if info.get("duration"):
                     parts.append(fmt_time(info["duration"]))
                 heights = [f.get("height") for f in info.get("formats") or [] if f.get("height")]
                 if heights:
                     h = max(heights)
-                    parts.append({2160: "до 4K", 4320: "до 8K", 1440: "до 2K"}.get(h, f"до {h}p"))
+                    res = {2160: "4K", 4320: "8K", 1440: "2K"}.get(h, f"{h}p")
+                    parts.append(t("up_to", res=res))
                 if info.get("live_status") == "is_live":
-                    parts.append("🔴 наживо")
+                    parts.append(t("live"))
                 meta = " · ".join(p for p in parts if p)
                 vid = info.get("id")
                 thumbs = info.get("thumbnails") or []
@@ -536,7 +870,7 @@ class App(ctk.CTk):
             urls = []
             if vid and "youtube" in (info.get("extractor_key") or info.get("ie_key") or "Youtube").lower():
                 urls.append(f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg")
-            urls += [t["url"] for t in reversed(thumbs) if t.get("url")][:2]
+            urls += [th["url"] for th in reversed(thumbs) if th.get("url")][:2]
             for u in urls:
                 try:
                     img = Image.open(io.BytesIO(http_get(u, 10)))
@@ -546,7 +880,7 @@ class App(ctk.CTk):
                     continue
             self.msgs.put(("preview", (token, title, meta, img)))
         except Exception as e:
-            msg = str(e).replace("ERROR: ", "")
+            msg = re.sub(r"^ERROR:\s*", "", str(e))
             self.msgs.put(("preview_err", (token, msg)))
 
     def _show_preview(self, token, title, meta, img):
@@ -555,29 +889,37 @@ class App(ctk.CTk):
         self.p_title.configure(text=title if len(title) < 110 else title[:107] + "…")
         self.p_meta.configure(text=meta)
         if img is not None:
-            tw, th = 320, 180  # cover-кроп 16:9 у 2x для чіткості
+            tw, th = 320, 180
             r = max(tw / img.width, th / img.height)
             img = img.convert("RGB").resize((int(img.width * r) + 1, int(img.height * r) + 1), Image.LANCZOS)
-            l, t = (img.width - tw) // 2, (img.height - th) // 2
-            img = rounded(img.crop((l, t, l + tw, t + th)), 20)
+            l, top = (img.width - tw) // 2, (img.height - th) // 2
+            img = rounded(img.crop((l, top, l + tw, top + th)), 20)
             self.thumb_img = ctk.CTkImage(img, size=(160, 90))
             self.thumb_lbl.configure(image=self.thumb_img)
         else:
             self.thumb_lbl.configure(image=None)
 
-    # ------------------------------------------------------------ скачування
+    # ------------------------------------------------------------ download
     def _build_args(self, s, folder, outtmpl):
-        a = ["--ignore-config", "--no-mtime", "--windows-filenames", "-P", folder, "-o", outtmpl,
-             "--yes-playlist" if s["playlist"] else "--no-playlist"]
+        a = [
+            "--ignore-config", "--no-mtime", "--windows-filenames",
+            "-P", folder, "-o", outtmpl,
+            "--yes-playlist" if s["playlist"] else "--no-playlist",
+        ]
         if self.ffmpeg:
             a += ["--ffmpeg-location", self.ffmpeg]
         if self.deno:
             a += ["--js-runtimes", f"deno:{self.deno}"]
         fmt = s["format"]
-        if s["mode"] == "Відео":
-            h = VIDEO_Q.get(s["quality"])
+        if s["mode"] == "video":
+            q = s["quality"]
+            h = None if q == "best" else int(q)
             if not self.ffmpeg:
-                a += ["-f", f"b[height<={h}]/b" if h else "b"]  # без ffmpeg — лише готові файли
+                ext = fmt.lower()
+                if h:
+                    a += ["-f", f"b[ext={ext}][height<={h}]/b[ext={ext}]/b[height<={h}]/b"]
+                else:
+                    a += ["-f", f"b[ext={ext}]/b"]
             else:
                 if fmt == "WEBM":
                     a += ["-f", "bv*[ext=webm]+ba[ext=webm]/b[ext=webm]/bv*+ba/b"]
@@ -593,91 +935,186 @@ class App(ctk.CTk):
                 if fmt != "WEBM":
                     a += ["--remux-video", fmt.lower()]
                 if s["subs"]:
-                    a += ["--write-auto-subs", "--sub-langs", "uk,en", "--embed-subs"]
+                    lang = get_lang()
+                    sub_langs = "en" if lang == "en" else f"{lang},en"
+                    a += ["--write-auto-subs", "--sub-langs", sub_langs, "--embed-subs"]
                 if s["thumb"] and fmt != "WEBM":
                     a += ["--embed-thumbnail", "--embed-metadata"]
         else:
+            aq = "0" if s["quality"] == "best" else f"{s['quality']}K"
             a += ["-f", "ba/b"]
-            if self.ffmpeg:
-                a += ["-x", "--audio-format", fmt.lower(), "--audio-quality", AUDIO_Q.get(s["quality"], "0")]
-                if s["thumb"] and fmt != "WAV":
-                    a += ["--embed-thumbnail", "--embed-metadata"]
-                elif s["thumb"]:
-                    a += ["--embed-metadata"]
+            a += ["-x", "--audio-format", fmt.lower(), "--audio-quality", aq]
+            if s["thumb"] and fmt != "WAV":
+                a += ["--embed-thumbnail", "--embed-metadata"]
+            elif s["thumb"]:
+                a += ["--embed-metadata"]
         return a
 
     def start(self):
         if self.busy:
             return
-        url = self.url_var.get().strip()
-        if not looks_like_url(url):
-            self._status("Встав посилання на відео 🙂", "#f4a261")
+        urls = parse_urls(self.url_var.get())
+        if not urls:
+            self._status(t("bad_url"), "#f4a261")
             self.url_entry.focus()
             return
+
+        mode = self._mode_id()
+        if mode == "audio" and not self.ffmpeg:
+            msg = t("need_ffmpeg_audio")
+            self._status("❌ " + msg, "#ff6b6b")
+            if not self._autotest:
+                messagebox.showwarning(APP_NAME, msg)
+            return
+
         folder = self.folder_var.get().strip() or DEFAULTS["folder"]
         try:
             os.makedirs(folder, exist_ok=True)
         except OSError as e:
-            messagebox.showerror(APP_NAME, f"Не можу створити папку:\n{e}")
+            msg = t("cant_create_folder", err=e)
+            self._status("❌ " + msg.replace("\n", " "), "#ff6b6b")
+            if not self._autotest:
+                messagebox.showerror(APP_NAME, msg)
             return
-        self._save()
-        s = dict(mode=self.mode_var.get(), format=self.fmt_var.get(), quality=self.q_var.get(),
-                 thumb=self.thumb_var.get(), subs=self.subs_var.get(), playlist=self.pl_var.get(),
-                 compat=self.compat_var.get())
+
+        probe = os.path.join(folder, ".ytd_write_test")
+        try:
+            with open(probe, "w", encoding="utf-8") as f:
+                f.write("ok")
+            os.remove(probe)
+        except OSError:
+            msg = t("folder_not_writable")
+            self._status("❌ " + msg, "#ff6b6b")
+            if not self._autotest:
+                messagebox.showerror(APP_NAME, msg)
+            return
+
+        if not self._autotest:
+            self._save()
+
+        qid = self._q_lbl_to_id.get(self.q_var.get(), "best")
+        if self.q_menu.cget("state") == "disabled":
+            qid = "best"
+        s = dict(
+            mode=mode,
+            format=self.fmt_var.get(),
+            quality=qid,
+            thumb=self.thumb_var.get(),
+            subs=self.subs_var.get(),
+            playlist=self.pl_var.get(),
+            compat=self.compat_var.get(),
+        )
         self.cancel_flag.clear()
         self.last_file = None
+        self.last_folder = folder
         self.part_files.clear()
+        self.show_btn_visible = False
+        self.show_file_btn.grid_forget()
         self._set_busy(True)
         self._bar(0)
-        self._status("Отримую інформацію…")
-        threading.Thread(target=self._download_worker, args=(url, folder, s), daemon=True).start()
+        if mode == "video" and not self.ffmpeg:
+            self._status(t("no_ffmpeg_video"), "#f4a261")
+        else:
+            self._status(t("getting_info"))
+        threading.Thread(target=self._download_worker, args=(urls, folder, s), daemon=True).start()
 
     def cancel(self):
         self.cancel_flag.set()
-        self._status("Зупиняю…")
+        self._status(t("stopping"))
 
-    def _download_worker(self, url, folder, s):
-        logger = Logger()
+    def _download_worker(self, urls, folder, s):
+        ok_paths = []
+        seen = set()
+        failed = 0
+        errors = []
+        multi = len(urls) > 1
         try:
-            outtmpl = "%(title).150B [%(id)s].%(ext)s"
-            if s["playlist"]:
-                o = self._base_opts()
-                o.update(extract_flat="in_playlist", noplaylist=False, skip_download=True)
-                with yt_dlp.YoutubeDL(o) as ydl:
-                    info = ydl.extract_info(url, download=False, process=False)
-                if info.get("_type") in ("playlist", "multi_video"):
-                    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", info.get("title") or "Плейлист").strip(" .")
-                    folder = os.path.join(folder, name[:120] or "Плейлист")
-                    outtmpl = "%(playlist_index)03d - %(title).150B.%(ext)s"
+            for idx, url in enumerate(urls, 1):
+                if self.cancel_flag.is_set():
+                    raise DownloadCancelled()
+                self.url_prefix = f"[{idx}/{len(urls)}]  " if multi else ""
+                logger = Logger()
+                target_folder = folder
+                outtmpl = "%(title).150B [%(id)s].%(ext)s"
+                try:
+                    is_playlist = False
+                    if s["playlist"]:
+                        o = self._base_opts()
+                        o.update(extract_flat="in_playlist", noplaylist=False, skip_download=True)
+                        with yt_dlp.YoutubeDL(o) as ydl:
+                            pinfo = ydl.extract_info(url, download=False, process=False)
+                        if pinfo and pinfo.get("_type") in ("playlist", "multi_video"):
+                            is_playlist = True
+                            name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", pinfo.get("title") or "Playlist").strip(" .")
+                            target_folder = os.path.join(folder, name[:120] or "Playlist")
+                            outtmpl = "%(playlist_index)03d - %(title).150B.%(ext)s"
+                    if self.cancel_flag.is_set():
+                        raise DownloadCancelled()
+
+                    opts = yt_dlp.parse_options(self._build_args(s, target_folder, outtmpl)).ydl_opts
+                    opts.update(
+                        quiet=True, no_warnings=True, noprogress=True, logger=logger,
+                        ignoreerrors=is_playlist,
+                        progress_hooks=[self._hook],
+                        postprocessor_hooks=[self._pp_hook],
+                    )
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                    if self.cancel_flag.is_set():
+                        raise DownloadCancelled()
+
+                    paths, e_failed = _collect_paths(info)
+                    failed += e_failed
+                    existing_here = 0
+                    for p in paths:
+                        if p and os.path.exists(p):
+                            existing_here += 1
+                            if p not in seen:
+                                seen.add(p)
+                                ok_paths.append(p)
+                        else:
+                            failed += 1
+                    if not paths and e_failed == 0:
+                        failed += 1
+                        errors.append(logger.errors[-1] if logger.errors else t("no_files"))
+                    if existing_here == 0 and logger.errors:
+                        errors.append(logger.errors[-1])
+                    elif e_failed > 0 and logger.errors:
+                        errors.extend(logger.errors)
+                except DownloadCancelled:
+                    raise
+                except SystemExit:
+                    failed += 1
+                    errors.append(t("bad_params"))
+                except Exception as e:
+                    if self.cancel_flag.is_set():
+                        raise DownloadCancelled()
+                    failed += 1
+                    errors.append(logger.errors[-1] if logger.errors else re.sub(r"^ERROR:\s*", "", str(e)))
+
             if self.cancel_flag.is_set():
                 raise DownloadCancelled()
-            opts = yt_dlp.parse_options(self._build_args(s, folder, outtmpl)).ydl_opts
-            opts.update(quiet=True, no_warnings=True, noprogress=True, logger=logger,
-                        progress_hooks=[self._hook], postprocessor_hooks=[self._pp_hook])
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
-            if self.cancel_flag.is_set():
-                raise DownloadCancelled()
-            if logger.errors and not self.last_file:
-                self.msgs.put(("error", logger.errors[-1]))
+
+            ok = len(ok_paths)
+            total = ok + failed
+            if ok == 0:
+                self.msgs.put(("error", errors[-1] if errors else t("no_files")))
             else:
-                self.msgs.put(("done", (len(logger.errors), folder)))
+                self.last_file = ok_paths[-1]
+                self.last_folder = os.path.dirname(self.last_file) or folder
+                actual_ext = Path(self.last_file).suffix.lstrip(".").upper()
+                self.msgs.put(("done", (ok, total, failed, errors, actual_ext, s["mode"], s["format"])))
         except DownloadCancelled:
             self._cleanup_parts()
             self.msgs.put(("cancelled", None))
-        except SystemExit:
-            self.msgs.put(("error", "Неправильні параметри завантаження"))
-        except Exception as e:
-            if self.cancel_flag.is_set():
-                self._cleanup_parts()
-                self.msgs.put(("cancelled", None))
-            else:
-                self.msgs.put(("error", logger.errors[-1] if logger.errors else str(e)))
 
     def _cleanup_parts(self):
         time.sleep(0.3)
         for p in list(self.part_files):
-            for f in (p, p + ".ytdl"):
+            if not p.lower().endswith(".part"):
+                continue
+            candidates = (p, p + ".ytdl", p[:-5] + ".ytdl")
+            for f in candidates:
                 try:
                     os.remove(f)
                 except OSError:
@@ -687,53 +1124,61 @@ class App(ctk.CTk):
         if self.cancel_flag.is_set():
             raise DownloadCancelled()
         info = d.get("info_dict") or {}
-        prefix = ""
+        pl_prefix = ""
         if info.get("playlist_index") and (info.get("n_entries") or info.get("playlist_count")):
-            prefix = f"[{info['playlist_index']}/{info.get('n_entries') or info.get('playlist_count')}]  "
+            pl_prefix = f"[{info['playlist_index']}/{info.get('n_entries') or info.get('playlist_count')}]  "
+        prefix = self.url_prefix + pl_prefix
         if d["status"] == "downloading":
-            if d.get("tmpfilename"):
-                self.part_files.add(d["tmpfilename"])
+            tmp = d.get("tmpfilename")
+            if tmp and tmp.lower().endswith(".part"):
+                self.part_files.add(tmp)
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             done = d.get("downloaded_bytes") or 0
             frac = done / total if total else 0
-            kind = "аудіо" if info.get("vcodec") == "none" else ("відео" if info.get("acodec") == "none" else "файл")
+            kind_key = (
+                "kind_audio" if info.get("vcodec") == "none"
+                else ("kind_video" if info.get("acodec") == "none" else "kind_file")
+            )
             speed = d.get("speed")
-            txt = (f"{prefix}Качаю {kind}: {frac * 100:.1f}%  ·  {fmt_bytes(done)} / {fmt_bytes(total)}"
-                   f"  ·  {fmt_bytes(speed) + '/с' if speed else '…'}  ·  залишилось {fmt_time(d.get('eta'))}")
+            speed_txt = f"{fmt_bytes(speed)}{t('per_sec')}" if speed else "…"
+            txt = t(
+                "dl_progress",
+                prefix=prefix,
+                kind=t(kind_key),
+                pct=f"{frac * 100:.1f}",
+                done=fmt_bytes(done),
+                total=fmt_bytes(total),
+                speed=speed_txt,
+                eta=fmt_time(d.get("eta")),
+            )
             self.msgs.put(("progress", (frac, txt)))
         elif d["status"] == "finished":
-            self.msgs.put(("progress", (1, f"{prefix}Обробляю…")))
-
-    PP_NAMES = {"Merger": "Зшиваю відео й аудіо", "FFmpegExtractAudio": "Конвертую аудіо",
-                "EmbedThumbnail": "Вшиваю обкладинку", "FFmpegMetadata": "Записую теги",
-                "FFmpegEmbedSubtitle": "Вшиваю субтитри", "FFmpegVideoRemuxer": "Пакую у контейнер",
-                "FFmpegThumbnailsConvertor": "Готую обкладинку"}
+            self.msgs.put(("progress", (1, t("processing", prefix=prefix))))
 
     def _pp_hook(self, d):
         if d["status"] == "started":
-            name = self.PP_NAMES.get(d.get("postprocessor"))
-            if name:
-                self.msgs.put(("progress", (1, f"{name}…")))
-        elif d["status"] == "finished":
-            fp = (d.get("info_dict") or {}).get("filepath")
-            if fp and d.get("postprocessor") == "MoveFiles":
-                self.last_file = fp
+            pp = d.get("postprocessor")
+            key = f"pp_{pp}"
+            if key in i18n.STRINGS["en"]:
+                self.msgs.put(("progress", (1, f"{self.url_prefix}{t(key)}…")))
 
-    # ------------------------------------------------------------ інструменти/оновлення
+    # ------------------------------------------------------------ tools / updates
     def install_tools(self):
         if not shutil.which("winget"):
-            messagebox.showinfo(APP_NAME, "winget не знайдено. Встанови ffmpeg і Deno вручну:\n"
-                                          "https://ffmpeg.org  та  https://deno.com")
+            messagebox.showinfo(APP_NAME, t("no_winget"))
             return
-        self.install_btn.configure(state="disabled", text="Ставлю…")
+        self.install_btn.configure(state="disabled", text=t("installing"))
 
         def work():
             ids = ([] if self.ffmpeg else ["Gyan.FFmpeg"]) + ([] if self.deno else ["DenoLand.Deno"])
             for pkg in ids:
-                subprocess.run(["winget", "install", "-e", "--id", pkg, "--silent",
-                                "--accept-source-agreements", "--accept-package-agreements"],
-                               creationflags=NO_WINDOW, capture_output=True)
+                subprocess.run(
+                    ["winget", "install", "-e", "--id", pkg, "--silent",
+                     "--accept-source-agreements", "--accept-package-agreements"],
+                    creationflags=NO_WINDOW, capture_output=True,
+                )
             self.msgs.put(("tools", None))
+
         threading.Thread(target=work, daemon=True).start()
 
     def _auto_update_check(self):
@@ -741,7 +1186,8 @@ class App(ctk.CTk):
             self.update_ytdlp(manual=False)
 
     def update_ytdlp(self, manual):
-        self.upd_btn.configure(text="перевіряю оновлення…", state="disabled")
+        self.upd_state = ("checking", None)
+        self._render_upd_btn()
 
         def work():
             try:
@@ -759,9 +1205,23 @@ class App(ctk.CTk):
                 self.msgs.put(("upd", ("updated", latest, manual)))
             except Exception as e:
                 self.msgs.put(("upd", ("error", str(e), manual)))
+
         threading.Thread(target=work, daemon=True).start()
 
-    # ------------------------------------------------------------ цикл повідомлень
+    def _check_app_update(self):
+        def work():
+            try:
+                data = json.loads(http_get(f"https://api.github.com/repos/{REPO}/releases/latest", 10))
+                tag = data.get("tag_name", "")
+                html_url = data.get("html_url", "")
+                if tag and html_url and ver_tuple(tag) > ver_tuple(APP_VERSION):
+                    self.msgs.put(("app_update", (tag, html_url)))
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------ message loop
     def _poll(self):
         try:
             while True:
@@ -776,58 +1236,83 @@ class App(ctk.CTk):
                     token, msg = data
                     if token == self.preview_token:
                         self.thumb_lbl.configure(image=None)
-                        self.p_title.configure(text="Не вдалося знайти відео")
+                        self.p_title.configure(text=t("preview_err"))
                         self.p_meta.configure(text=msg[:90])
                 elif kind == "done":
-                    errors, folder = data
+                    ok, total, failed, errors, actual_ext, mode, chosen_fmt = data
                     self._set_busy(False)
                     self._bar(1)
-                    name = os.path.basename(self.last_file) if self.last_file else "готово"
-                    extra = f"  (з помилками: {errors})" if errors else ""
-                    self._status(f"✅ {name}{extra}", "#5cd67a")
-                    self._finished_actions(folder)
+                    self.s["downloads"] = self.s.get("downloads", 0) + ok
+                    if not self._autotest:
+                        save_settings(self.s)
+                    self.show_btn_visible = True
+                    self.show_file_btn.grid(row=0, column=1, sticky="e", padx=(8, 0))
+                    fmt_note = ""
+                    if mode == "video" and actual_ext and actual_ext != chosen_fmt.upper():
+                        fmt_note = t("format_differs", ext=actual_ext)
+                    if failed > 0:
+                        self._status(f"⚠ {t('partial', ok=ok, total=total)}{fmt_note}", "#f4a261")
+                        self._finished_actions()
+                        if not self._autotest and errors:
+                            err_txt = "\n".join(f"• {e[:200]}" for e in errors[:5])
+                            messagebox.showwarning(APP_NAME, t("partial_msg", ok=ok, total=total, errors=err_txt))
+                    else:
+                        name = os.path.basename(self.last_file) if ok == 1 and self.last_file else t("done_n_files", n=ok)
+                        self._status(f"✅ {name}{fmt_note}", "#5cd67a")
+                        self._finished_actions()
                 elif kind == "error":
                     self._set_busy(False)
                     self._bar(0)
-                    self._status("❌ Помилка скачування", "#ff6b6b")
-                    if getattr(self, "_autotest", None):
-                        Path(self._autotest.split("|")[2]).write_text("❌ " + data, "utf-8")
-                        continue
-                    messagebox.showerror(APP_NAME, data[:1500])
+                    msg = friendly_error(data)
+                    first = msg.split("\n", 1)[0][:90]
+                    self._status(f"❌ {first or t('error_status')}", "#ff6b6b")
+                    if not self._autotest:
+                        messagebox.showerror(APP_NAME, msg)
                 elif kind == "cancelled":
                     self._set_busy(False)
-                    self.bar.set(0)
                     self._bar(0)
-                    self._status("Скачування зупинено")
+                    self._status(t("cancelled"))
                 elif kind == "tools":
                     self.ffmpeg, self.deno = find_ffmpeg(), find_deno()
-                    self.install_btn.configure(state="normal", text="Встановити")
+                    self.install_btn.configure(state="normal", text=t("install"))
                     self._refresh_tools()
+                elif kind == "app_update":
+                    self.app_update = data
+                    self._render_app_update()
                 elif kind == "upd":
                     state, val, manual = data
-                    save_settings(self.s)
-                    self.upd_btn.configure(state="normal")
+                    if not self._autotest:
+                        save_settings(self.s)
                     if state == "latest":
-                        self.upd_btn.configure(text=f"yt-dlp {YTDLP_VERSION} · актуальна ✓")
-                        if manual:
-                            messagebox.showinfo(APP_NAME, f"yt-dlp вже найновіший ({YTDLP_VERSION}).")
+                        self.upd_state = ("latest", YTDLP_VERSION)
+                        self._render_upd_btn()
+                        if manual and not self._autotest:
+                            messagebox.showinfo(APP_NAME, t("upd_latest_msg", v=YTDLP_VERSION))
                     elif state == "updated":
-                        self.upd_btn.configure(text=f"yt-dlp {val} завантажено · перезапусти програму")
-                        if manual:
-                            messagebox.showinfo(APP_NAME, f"yt-dlp оновлено до {val}.\nПерезапусти програму.")
+                        self.upd_state = ("updated", val)
+                        self._render_upd_btn()
+                        if manual and not self._autotest:
+                            messagebox.showinfo(APP_NAME, t("upd_ready_msg", v=val))
                     else:
-                        self.upd_btn.configure(text=f"yt-dlp {YTDLP_VERSION} · оновити")
-                        if manual:
-                            messagebox.showwarning(APP_NAME, f"Не вдалося оновити:\n{val}")
+                        self.upd_state = ("error", None)
+                        self._render_upd_btn()
+                        if manual and not self._autotest:
+                            messagebox.showwarning(APP_NAME, t("upd_fail", err=val))
         except queue.Empty:
             pass
         self.after(100, self._poll)
 
-    def _finished_actions(self, folder):
-        if self.last_file and os.path.exists(self.last_file):
-            subprocess.Popen(["explorer", "/select,", os.path.normpath(self.last_file)])
-        else:
-            os.startfile(folder)
+    def _finished_actions(self):
+        if os.name == "nt":
+            try:
+                winsound.MessageBeep(winsound.MB_OK)
+            except Exception:
+                pass
+            if self.focus_displayof() is None:
+                try:
+                    _flash_window(int(self.wm_frame(), 16))
+                except Exception:
+                    pass
 
 
 def main():

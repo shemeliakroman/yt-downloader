@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-python -m pip install -U -r requirements.txt pyinstaller || exit /b 1
+python -m pip install -U -r requirements.txt pyinstaller==6.22.3 || exit /b 1
 python -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --name "YT-Downloader" --icon icon.ico ^
   --add-data "icon.ico;." --add-data "icon.png;." ^

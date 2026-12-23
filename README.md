@@ -13,6 +13,7 @@
   <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/shemeliakroman/yt-downloader?label=%D0%97%D0%B0%D0%B2%D0%B0%D0%BD%D1%82%D0%B0%D0%B6%D0%B8%D1%82%D0%B8&style=for-the-badge&color=e5383b" alt="download"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-blue?style=for-the-badge" alt="windows">
   <img src="https://img.shields.io/github/license/shemeliakroman/yt-downloader?style=for-the-badge" alt="license">
+  <a href="https://ko-fi.com/romashka12"><img src="https://img.shields.io/badge/Ko--fi-%D0%9F%D1%96%D0%B4%D1%82%D1%80%D0%B8%D0%BC%D0%B0%D1%82%D0%B8-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Ko-fi"></a>
 </p>
 
 <p align="center">
@@ -23,26 +24,36 @@
 
 - 🎬 **Відео до 4K / 8K**: MP4, MKV, WEBM
 - 🎵 **Тільки аудіо**: MP3 (до 320 kbps), M4A, OPUS, FLAC, WAV
-- 📋 **Автовставка**: скопіюй посилання, і програма сама його підхопить
+- 🌍 **6 мов інтерфейсу** (визначається автоматично): Українська, English, Polski, Deutsch, Español, Français
+- 📋 **Автовставка** та **кілька посилань одразу** (через пробіл)
 - 🖼️ **Прев'ю**: обкладинка, назва, канал, тривалість і максимальна якість
-- 📚 **Плейлисти**: окрема папка, файли пронумеровані
-- 🏷️ Вшиває **обкладинку, теги й субтитри** (укр/англ)
+- 📚 **Плейлисти**: окрема папка, файли пронумеровані, чесний звіт при часткових помилках
+- 🏷️ Вшиває **обкладинку, теги й субтитри**
 - 📺 **Режим сумісності** (H.264): грає на будь-якому телевізорі чи телефоні
-- ⏸️ Кнопка «Стоп» прибирає недокачане
-- 🔄 **Автооновлення** рушія завантаження: YouTube часто щось змінює, програма підлаштовується сама
+- ⏸️ Кнопка «Стоп» безпечно прибирає лише недокачані `.part`-файли
+- 🔔 Сповіщення про завершення (звук, підсвітка вікна і кнопка «Показати у папці»)
+- 💬 Зрозумілі повідомлення про помилки
+- 🔄 **Автооновлення** рушія завантаження (yt-dlp) і сповіщення про нові версії програми
 - 💾 Запам'ятовує всі налаштування
 
 ## 📥 Встановлення
 
 1. Завантаж **`YT-Downloader.exe`** з [останнього релізу](../../releases/latest).
 2. Запусти його. Встановлювати нічого не треба.
-3. Для найкращої якості потрібні **ffmpeg** і **Deno**. Якщо їх немає, внизу вікна з'явиться кнопка **«Встановити»**, яка поставить їх автоматично через `winget`. Можна й вручну:
+3. Залежності для повної роботи:
+   - **FFmpeg** — потрібен для конвертації аудіо (MP3, M4A, OPUS, FLAC, WAV), зшивання відео й аудіо та якості понад 720p. Без нього режим «Аудіо» заблоковано, а відео качається готовим файлом до ~720p.
+   - **Deno** — потрібен YouTube, щоб віддавати всі формати й високу якість.
+   Якщо чогось немає, внизу вікна з'явиться кнопка **«Встановити»** (через `winget`), або постав вручну:
    ```powershell
    winget install Gyan.FFmpeg DenoLand.Deno
    ```
 
 > [!NOTE]
-> Windows SmartScreen або антивірус можуть попередити про «невідомого видавця». Це нормально для програм без платного цифрового підпису. Натисни «Докладніше» → «Виконати в будь-якому разі». Код відкритий, тож можна перевірити самому або [зібрати exe власноруч](#-збірка-з-коду).
+> Виконуваний файл `.exe` не має платного цифрового підпису, тому Windows може показувати попередження. Завантажуй програму лише з офіційної сторінки [Releases](../../releases/latest); вихідний код відкритий, і за бажанням ти можеш [зібрати exe самостійно](#-збірка-з-коду).
+
+## ☕ Підтримати автора
+
+Якщо програма стала в пригоді — можна пригостити автора кавою на [Ko-fi](https://ko-fi.com/romashka12) ❤️
 
 ## 🛠️ Збірка з коду
 
@@ -73,7 +84,11 @@ python yt_downloader.py        # запустити без збірки
 <details>
 <summary>🇬🇧 English</summary>
 
-**YT Downloader** is a simple Windows app to download YouTube videos (up to 4K/8K) or audio (MP3/M4A/OPUS/FLAC/WAV) by link. It has a clean UI, video previews, playlist support, embedded thumbnails/metadata/subtitles and self-updates its download engine (yt-dlp).
-Grab the `.exe` from [Releases](../../releases/latest). ffmpeg and Deno are needed for best quality; the app can install them via `winget`. The UI is in Ukrainian. For personal use only, so respect YouTube's Terms of Service and copyright.
+**YT Downloader** is a simple Windows app to download YouTube videos (up to 4K/8K) or audio (MP3/M4A/OPUS/FLAC/WAV) by link.
+- **6 UI languages** (auto-detected): Ukrainian, English, Polish, German, Spanish, French.
+- Supports multiple links at once, playlists, embedded thumbnails/metadata/subtitles, friendly error messages, self-updating yt-dlp, and app update notices.
+- Grab `YT-Downloader.exe` from [Releases](../../releases/latest). **FFmpeg** is required for audio conversion, merging streams, and quality >720p; **Deno** is needed for all YouTube formats. Both can be installed via the in-app button (`winget`).
+- Like the app? You can support the author on [Ko-fi](https://ko-fi.com/romashka12).
+- For personal use only — please respect YouTube's Terms of Service and copyright.
 
 </details>
