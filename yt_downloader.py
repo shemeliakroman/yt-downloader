@@ -1,6 +1,8 @@
 """YT Downloader — download video/audio from YouTube, built-in library & player."""
+import copy
 import ctypes
 from ctypes import wintypes
+import functools
 import io
 import json
 import os
@@ -11,21 +13,23 @@ import subprocess
 import sys
 import threading
 import time
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox
 
 if os.name == "nt":
     import winsound
 
 import i18n
 from i18n import LANGS, detect_lang, get_lang, set_lang, t
-from library import Library
+from library import Library, extract_yt_id
 from player import AudioEngine, MediaServer
 
 APP_NAME = "YT Downloader"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 REPO = "shemeliakroman/yt-downloader"
 KOFI_URL = "https://ko-fi.com/romashka12"
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "YTDownloader"
@@ -35,30 +39,59 @@ SETTINGS_FILE = APP_DIR / "settings.json"
 FROZEN = getattr(sys, "frozen", False)
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 LIB_PAGE_SIZE = 30
+INFO_CACHE_TTL = 180
+INFO_CACHE_MAX = 10
+
+# Static hint so PyInstaller bundles yt_dlp and runs hook-yt_dlp.py
+if False:
+    import yt_dlp  # noqa: F401
+
+yt_dlp = None
+DownloadCancelled = Exception
+USING_PYZ = False
+YTDLP_VERSION = "…"
+_ytdlp_event = threading.Event()
+_ytdlp_lock = threading.Lock()
 
 
-def _import_ytdlp():
-    """Use updated yt-dlp.pyz if available, otherwise bundled yt-dlp."""
-    if PYZ.exists():
-        sys.path.insert(0, str(PYZ))
-        try:
-            import yt_dlp  # noqa: F401
-            return sys.modules["yt_dlp"], True
-        except Exception:
-            sys.path.remove(str(PYZ))
-            for m in [m for m in sys.modules if m == "yt_dlp" or m.startswith("yt_dlp.")]:
-                del sys.modules[m]
-    import yt_dlp
-    return yt_dlp, False
+def _load_ytdlp():
+    """Lazily import yt-dlp.pyz if available, otherwise bundled yt-dlp."""
+    global yt_dlp, DownloadCancelled, USING_PYZ, YTDLP_VERSION
+    if _ytdlp_event.is_set():
+        return yt_dlp
+    with _ytdlp_lock:
+        if _ytdlp_event.is_set():
+            return yt_dlp
+        if PYZ.exists():
+            sys.path.insert(0, str(PYZ))
+            try:
+                import yt_dlp as _mod  # noqa: F401
+                yt_dlp = sys.modules["yt_dlp"]
+                USING_PYZ = True
+            except Exception:
+                if str(PYZ) in sys.path:
+                    sys.path.remove(str(PYZ))
+                for m in [m for m in sys.modules if m == "yt_dlp" or m.startswith("yt_dlp.")]:
+                    del sys.modules[m]
+        if yt_dlp is None:
+            import yt_dlp as _mod
+            yt_dlp = _mod
+            USING_PYZ = False
+        from yt_dlp.utils import DownloadCancelled as _dc
+        DownloadCancelled = _dc
+        YTDLP_VERSION = yt_dlp.version.__version__
+        _ytdlp_event.set()
+        return yt_dlp
 
 
-yt_dlp, USING_PYZ = _import_ytdlp()
-from yt_dlp.utils import DownloadCancelled  # noqa: E402
+def _ensure_ytdlp():
+    if not _ytdlp_event.is_set():
+        return _load_ytdlp()
+    return yt_dlp
+
 
 import customtkinter as ctk  # noqa: E402
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
-
-YTDLP_VERSION = yt_dlp.version.__version__
 
 # ---------------------------------------------------------------- UI constants
 VIDEO_FORMATS = ["MP4", "MKV", "WEBM"]
@@ -225,6 +258,7 @@ def rounded(img, radius):
     return img
 
 
+@functools.lru_cache(maxsize=32)
 def make_placeholder_thumb(kind, ext, size=(224, 126), radius=16):
     w, h = size
     bg = (42, 34, 46) if kind == "audio" else (34, 38, 48)
@@ -404,9 +438,15 @@ class App(ctk.CTk):
         self.part_files = set()
         self.thumb_img = None
         self.url_prefix = ""
-        self.upd_state = ("idle", YTDLP_VERSION)
+        self.upd_state = ("loading", YTDLP_VERSION)
         self.app_update = None  # (tag, html_url)
         self.show_btn_visible = False
+
+        # Prefetch info cache for instant download start
+        self._info_cache = {}
+        self._prefetch_inflight = {}
+        self._cache_lock = threading.Lock()
+        self._seek_after = None
 
         # Library & inline player state (preserved across language switches)
         self.active_tab = "download"
@@ -440,7 +480,10 @@ class App(ctk.CTk):
         self._switch_tab(self.active_tab)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<FocusIn>", self._on_focus)
+        self.bind_all("<Control-KeyPress>", self._on_ctrl_key, add="+")
+        self.bind_all("<KeyPress-space>", self._on_space_key, add="+")
         self.after(100, self._poll)
+        threading.Thread(target=self._init_ytdlp_bg, daemon=True).start()
 
         if self._autotest:
             self._save = lambda *a: None
@@ -456,9 +499,62 @@ class App(ctk.CTk):
             self.url_var.set(url)
             self.after(900, self.start)
         else:
-            self.after(400, self._clipboard_autofill)
-            self.after(1500, self._auto_update_check)
+            self.after(250, self._clipboard_autofill)
             self.after(1200, self._check_app_update)
+
+    def _init_ytdlp_bg(self):
+        try:
+            _load_ytdlp()
+            self.msgs.put(("ytdlp_loaded", YTDLP_VERSION))
+        except Exception:
+            self.msgs.put(("ytdlp_loaded", YTDLP_VERSION))
+
+    # ------------------------------------------------------------ shortcuts
+    def _on_ctrl_key(self, event):
+        # Leave AltGr European characters untouched
+        if (event.state & 0x20000) and event.char and ord(event.char) >= 32:
+            return
+        kc = event.keycode
+        w = event.widget
+        if isinstance(w, tk.Entry):
+            if kc == 65:  # Ctrl+A
+                w.select_range(0, "end")
+                w.icursor("end")
+                return "break"
+            if kc == 67:  # Ctrl+C
+                w.event_generate("<<Copy>>")
+                return "break"
+            if kc == 86:  # Ctrl+V
+                w.event_generate("<<Paste>>")
+                return "break"
+            if kc == 88:  # Ctrl+X
+                w.event_generate("<<Cut>>")
+                return "break"
+            if kc == 90:  # Ctrl+Z
+                w.event_generate("<<Undo>>")
+                return "break"
+        else:
+            if kc == 86 and self.active_tab == "download":  # Ctrl+V anywhere on Download tab
+                self.paste()
+                self.url_entry.focus()
+                return "break"
+        if kc == 49:  # Ctrl+1
+            self._switch_tab("download")
+            return "break"
+        if kc == 50:  # Ctrl+2
+            self._switch_tab("library")
+            return "break"
+        if kc == 70:  # Ctrl+F
+            self._switch_tab("library")
+            self.lib_search_entry.focus()
+            return "break"
+
+    def _on_space_key(self, event):
+        if isinstance(event.widget, tk.Entry):
+            return
+        if self.cur_audio_id:
+            self._toggle_inline_audio()
+            return "break"
 
     # ------------------------------------------------------------ UI helpers
     def _font(self, size=13, weight="normal"):
@@ -885,14 +981,12 @@ class App(ctk.CTk):
         self.ab_seek = ctk.CTkSlider(
             bot, from_=0, to=1000, height=14,
             progress_color=ACCENT, button_color=ACCENT, button_hover_color=ACCENT_HOVER,
+            command=self._on_seek_drag,
         )
         self.ab_seek.set(0)
         self.ab_seek.grid(row=0, column=1, sticky="ew", padx=8)
         self.ab_seek.bind("<ButtonPress-1>", self._on_seek_press, add="+")
         self.ab_seek.bind("<ButtonRelease-1>", self._on_seek_release, add="+")
-        if hasattr(self.ab_seek, "_canvas"):
-            self.ab_seek._canvas.bind("<ButtonPress-1>", self._on_seek_press, add="+")
-            self.ab_seek._canvas.bind("<ButtonRelease-1>", self._on_seek_release, add="+")
         self.ab_dur = ctk.CTkLabel(bot, text="0:00", width=40, font=self._font(10), text_color=MUTED)
         self.ab_dur.grid(row=0, column=2)
 
@@ -1341,6 +1435,13 @@ class App(ctk.CTk):
         if not self._autotest:
             save_settings(self.s)
 
+    def _on_seek_drag(self, val):
+        if not self.cur_audio_id:
+            return
+        dur = self.audio_engine.duration or 0
+        if dur > 0:
+            self.ab_cur.configure(text=fmt_time((float(val) / 1000.0) * dur))
+
     def _on_seek_press(self, _event=None):
         self.audio_seeking = True
 
@@ -1349,10 +1450,21 @@ class App(ctk.CTk):
         if not self.cur_audio_id:
             return
         dur = self.audio_engine.duration or 0
-        if dur > 0:
-            sec = (self.ab_seek.get() / 1000.0) * dur
+        if dur <= 0:
+            return
+        sec = (self.ab_seek.get() / 1000.0) * dur
+        self.ab_cur.configure(text=fmt_time(sec))
+        if self._seek_after:
+            try:
+                self.after_cancel(self._seek_after)
+            except Exception:
+                pass
+        self._seek_after = self.after(40, lambda _s=sec: self._commit_seek(_s))
+
+    def _commit_seek(self, sec):
+        self._seek_after = None
+        if self.cur_audio_id:
             self.audio_engine.seek(sec)
-            self.ab_cur.configure(text=fmt_time(sec))
 
     # ------------------------------------------------------------ UI state
     def _mode_id(self):
@@ -1466,7 +1578,9 @@ class App(ctk.CTk):
 
     def _render_upd_btn(self):
         state, val = self.upd_state
-        if state == "checking":
+        if state == "loading":
+            self.upd_btn.configure(text="yt-dlp …", state="disabled")
+        elif state == "checking":
             self.upd_btn.configure(text=t("upd_checking"), state="disabled")
         elif state == "latest":
             self.upd_btn.configure(text=t("upd_latest", v=val or YTDLP_VERSION), state="normal")
@@ -1578,7 +1692,7 @@ class App(ctk.CTk):
                 self.after_cancel(self.preview_after)
             except Exception:
                 pass
-        self.preview_after = self.after(500, self._start_preview)
+        self.preview_after = self.after(120, self._start_preview)
 
     def _base_opts(self):
         o = {"quiet": True, "no_warnings": True, "noprogress": True, "logger": Logger()}
@@ -1609,11 +1723,58 @@ class App(ctk.CTk):
         threading.Thread(target=self._preview_worker, args=(url, token, self.pl_var.get()), daemon=True).start()
 
     def _preview_worker(self, url, token, playlist):
+        fast_img = None
+        fast_shown = False
+        vid = extract_yt_id(url) if (not playlist and re.search(r"(youtube\.com|youtu\.be)/", url)) else None
+        # 1) Fast path: YouTube oEmbed + thumbnail (~0.3s)
+        if vid:
+            oembed_data = {}
+            def _fetch_oembed():
+                try:
+                    oe_url = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe="")
+                    oembed_data["d"] = json.loads(http_get(oe_url, 5))
+                except Exception:
+                    pass
+            def _fetch_thumb():
+                nonlocal fast_img
+                try:
+                    img = Image.open(io.BytesIO(http_get(f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg", 5)))
+                    img.load()
+                    fast_img = img
+                except Exception:
+                    pass
+            t1 = threading.Thread(target=_fetch_oembed, daemon=True)
+            t2 = threading.Thread(target=_fetch_thumb, daemon=True)
+            t1.start(); t2.start()
+            t1.join(5.0); t2.join(5.0)
+            d = oembed_data.get("d")
+            if d:
+                fast_shown = True
+                self.msgs.put(("preview", (token, d.get("title") or "Untitled", d.get("author_name") or "", fast_img)))
+
+        # 2) Full extraction + prefetch cache for instant download start
+        inflight = None
         try:
+            ydl_mod = _ensure_ytdlp()
+            if not playlist:
+                with self._cache_lock:
+                    old = self._prefetch_inflight.get(url)
+                    if old is None:
+                        inflight = threading.Event()
+                        self._prefetch_inflight[url] = inflight
             opts = self._base_opts()
             opts.update(skip_download=True, extract_flat="in_playlist", noplaylist=not playlist)
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            with ydl_mod.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False, process=False)
+                cookies = list(ydl.cookiejar)
+
+            if info and not playlist and info.get("_type") in (None, "video"):
+                with self._cache_lock:
+                    self._info_cache[url] = {"info": info, "cookies": cookies, "ts": time.time()}
+                    if len(self._info_cache) > INFO_CACHE_MAX:
+                        oldest_k = min(self._info_cache, key=lambda k: self._info_cache[k]["ts"])
+                        self._info_cache.pop(oldest_k, None)
+
             if info.get("_type") in ("playlist", "multi_video"):
                 entries = info.get("entries") or []
                 try:
@@ -1623,7 +1784,7 @@ class App(ctk.CTk):
                 n = info.get("playlist_count") or len(entries)
                 title = info.get("title") or "Playlist"
                 meta = t("playlist_meta", n=n) + (f" · {info['uploader']}" if info.get("uploader") else "")
-                vid = entries[0].get("id") if entries else None
+                p_vid = entries[0].get("id") if entries else None
                 thumbs = info.get("thumbnails") or (entries[0].get("thumbnails") if entries else None) or []
             else:
                 title = info.get("title") or "Untitled"
@@ -1638,24 +1799,33 @@ class App(ctk.CTk):
                 if info.get("live_status") == "is_live":
                     parts.append(t("live"))
                 meta = " · ".join(p for p in parts if p)
-                vid = info.get("id")
+                p_vid = info.get("id")
                 thumbs = info.get("thumbnails") or []
-            img = None
-            urls = []
-            if vid and "youtube" in (info.get("extractor_key") or info.get("ie_key") or "Youtube").lower():
-                urls.append(f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg")
-            urls += [th["url"] for th in reversed(thumbs) if th.get("url")][:2]
-            for u in urls:
-                try:
-                    img = Image.open(io.BytesIO(http_get(u, 10)))
-                    img.load()
-                    break
-                except Exception:
-                    continue
+
+            img = fast_img
+            if img is None:
+                urls = []
+                if p_vid and "youtube" in (info.get("extractor_key") or info.get("ie_key") or "Youtube").lower():
+                    urls.append(f"https://i.ytimg.com/vi/{p_vid}/mqdefault.jpg")
+                urls += [th["url"] for th in reversed(thumbs) if th.get("url")][:2]
+                for u in urls:
+                    try:
+                        img = Image.open(io.BytesIO(http_get(u, 10)))
+                        img.load()
+                        break
+                    except Exception:
+                        continue
             self.msgs.put(("preview", (token, title, meta, img)))
         except Exception as e:
-            msg = re.sub(r"^ERROR:\s*", "", str(e))
-            self.msgs.put(("preview_err", (token, msg)))
+            if not fast_shown:
+                msg = re.sub(r"^ERROR:\s*", "", str(e))
+                self.msgs.put(("preview_err", (token, msg)))
+        finally:
+            if inflight is not None:
+                with self._cache_lock:
+                    if self._prefetch_inflight.get(url) is inflight:
+                        self._prefetch_inflight.pop(url, None)
+                inflight.set()
 
     def _show_preview(self, token, title, meta, img):
         if token != self.preview_token:
@@ -1677,6 +1847,7 @@ class App(ctk.CTk):
     def _build_args(self, s, folder, outtmpl):
         a = [
             "--ignore-config", "--no-mtime", "--windows-filenames",
+            "--concurrent-fragments", "4",
             "-P", folder, "-o", outtmpl,
             "--yes-playlist" if s["playlist"] else "--no-playlist",
         ]
@@ -1799,6 +1970,7 @@ class App(ctk.CTk):
         self._status(t("stopping"))
 
     def _download_worker(self, urls, folder, s):
+        ydl_mod = _ensure_ytdlp()
         ok_paths = []
         seen = set()
         failed = 0
@@ -1819,7 +1991,7 @@ class App(ctk.CTk):
                     if s["playlist"]:
                         o = self._base_opts()
                         o.update(extract_flat="in_playlist", noplaylist=False, skip_download=True)
-                        with yt_dlp.YoutubeDL(o) as ydl:
+                        with ydl_mod.YoutubeDL(o) as ydl:
                             pinfo = ydl.extract_info(url, download=False, process=False)
                         if pinfo and pinfo.get("_type") in ("playlist", "multi_video"):
                             is_playlist = True
@@ -1829,15 +2001,43 @@ class App(ctk.CTk):
                     if self.cancel_flag.is_set():
                         raise DownloadCancelled()
 
-                    opts = yt_dlp.parse_options(self._build_args(s, target_folder, outtmpl)).ydl_opts
+                    cached = None
+                    if not is_playlist:
+                        with self._cache_lock:
+                            inflight = self._prefetch_inflight.get(url)
+                        if inflight is not None:
+                            while not inflight.wait(timeout=0.1):
+                                if self.cancel_flag.is_set():
+                                    raise DownloadCancelled()
+                        with self._cache_lock:
+                            entry = self._info_cache.get(url)
+                            if entry and time.time() - entry["ts"] < INFO_CACHE_TTL:
+                                cached = entry
+
+                    opts = ydl_mod.parse_options(self._build_args(s, target_folder, outtmpl)).ydl_opts
                     opts.update(
                         quiet=True, no_warnings=True, noprogress=True, logger=logger,
                         ignoreerrors=is_playlist,
                         progress_hooks=[self._hook],
                         postprocessor_hooks=[self._pp_hook],
                     )
-                    with yt_dlp.YoutubeDL(opts) as ydl:
-                        info = ydl.extract_info(url, download=True)
+                    with ydl_mod.YoutubeDL(opts) as ydl:
+                        info = None
+                        if cached is not None:
+                            try:
+                                for ck in cached["cookies"]:
+                                    ydl.cookiejar.set_cookie(ck)
+                                info = ydl.process_ie_result(copy.deepcopy(cached["info"]), download=True)
+                            except DownloadCancelled:
+                                raise
+                            except Exception:
+                                if self.cancel_flag.is_set():
+                                    raise DownloadCancelled()
+                                with self._cache_lock:
+                                    self._info_cache.pop(url, None)
+                                info = ydl.extract_info(url, download=True)
+                        else:
+                            info = ydl.extract_info(url, download=True)
                     if self.cancel_flag.is_set():
                         raise DownloadCancelled()
 
@@ -1977,6 +2177,7 @@ class App(ctk.CTk):
 
         def work():
             try:
+                _ensure_ytdlp()
                 data = json.loads(http_get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"))
                 latest = data["tag_name"]
                 self.s["last_update_check"] = time.time()
@@ -2012,7 +2213,12 @@ class App(ctk.CTk):
         try:
             while True:
                 kind, data = self.msgs.get_nowait()
-                if kind == "progress":
+                if kind == "ytdlp_loaded":
+                    self.upd_state = ("idle", data)
+                    self._render_upd_btn()
+                    if not self._autotest:
+                        self.after(300, self._auto_update_check)
+                elif kind == "progress":
                     if self.busy:
                         self._bar(data[0])
                         self._status(data[1])

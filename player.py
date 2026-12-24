@@ -1,4 +1,5 @@
 """Built-in inline AudioEngine (ffmpeg + winmm) and MediaServer (HTML5 player)."""
+import bisect
 import ctypes
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +29,9 @@ BYTES_PER_SAMPLE = 2
 BYTES_PER_SEC = SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE  # 176400
 BUF_SIZE = 32768
 NUM_SLOTS = 8
+DECODE_CHUNK = 65536
+MAX_RAM_PCM = 180 * 1024 * 1024  # ~17 min stereo 44.1kHz 16-bit PCM
+RAM_MAX_SEC = 960
 PLAYER_TITLE = "YT Downloader Player"
 
 MIME_MAP = {
@@ -108,34 +112,49 @@ else:
 
 
 class AudioEngine:
-    """Inline PCM audio player using ffmpeg pipe + Windows winmm waveOut."""
+    """Instant non-blocking audio player: persistent winmm handle + RAM PCM cache."""
 
     def __init__(self, ffmpeg_getter, on_ended=None):
         self._ffmpeg_getter = ffmpeg_getter
         self._on_ended = on_ended
-        self._ctl_lock = threading.Lock()
-        self._state_lock = threading.Lock()
-        self._gen = 0
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._closed = False
+        self._play_gen = 0
+        self._pcm_gen = 0
+        self._cmd_pending = False
         self._handle = None
-        self._proc = None
-        self._worker = None
+        self._feeder = None
+        self._dec_thread = None
+        self._dec_proc = None
+        self._str_proc = None
+        self._mode = None
         self.path = None
         self.duration = None
         self.volume = 0.85
         self._base_pos = 0.0
         self._last_pos = 0.0
+        self._seek_byte = 0
+        self._start_paused = False
         self._playing = False
         self._paused = False
+        self._pcm_path = None
+        self._pcm_chunks = []
+        self._pcm_cum = [0]
+        self._pcm_len = 0
+        self._pcm_done = False
+        self._pcm_overflow = False
+        self._pcm_error = False
 
     def available(self):
         return os.name == "nt" and _winmm is not None and bool(self._ffmpeg_getter())
 
     def is_playing(self):
-        with self._state_lock:
+        with self._lock:
             return self._playing
 
     def is_paused(self):
-        with self._state_lock:
+        with self._lock:
             return self._paused
 
     def _apply_volume_locked(self):
@@ -145,40 +164,382 @@ class AudioEngine:
 
     def set_volume(self, vol):
         v = max(0.0, min(1.0, float(vol)))
-        with self._state_lock:
+        with self._lock:
             self.volume = v
             self._apply_volume_locked()
 
-    def _stop_current_unlocked(self):
-        self._gen += 1
-        with self._state_lock:
-            proc = self._proc
-            h = self._handle
-            worker = self._worker
-            self._playing = False
-            self._paused = False
-        if proc:
-            try:
+    @staticmethod
+    def _kill_proc_async(proc):
+        if not proc:
+            return
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _cleanup_proc(proc):
+        if not proc:
+            return
+        try:
+            if proc.poll() is None:
                 proc.kill()
-            except Exception:
-                pass
-        if _winmm and h:
-            try:
-                _winmm.waveOutReset(h)
-            except Exception:
-                pass
-        if worker and worker.is_alive() and worker is not threading.current_thread():
-            worker.join(timeout=2.0)
+            proc.wait(timeout=1.5)
+        except Exception:
+            pass
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
 
-    def stop(self):
-        with self._ctl_lock:
-            self._stop_current_unlocked()
-            with self._state_lock:
-                self._base_pos = 0.0
-                self._last_pos = 0.0
+    def _clear_cache_locked(self):
+        self._pcm_gen += 1
+        old_dec = self._dec_proc
+        self._dec_proc = None
+        self._pcm_path = None
+        self._pcm_chunks = []
+        self._pcm_cum = [0]
+        self._pcm_len = 0
+        self._pcm_done = False
+        self._pcm_overflow = False
+        self._pcm_error = False
+        return old_dec
 
-    def close(self):
-        self.stop()
+    def _ensure_feeder_locked(self):
+        if self._feeder is None or not self._feeder.is_alive():
+            self._feeder = threading.Thread(target=self._feeder_loop, daemon=True)
+            self._feeder.start()
+
+    def _start_decoder_locked(self, path, ffmpeg):
+        self._pcm_gen += 1
+        pgen = self._pcm_gen
+        old_dec = self._dec_proc
+        self._dec_proc = None
+        self._pcm_path = path
+        self._pcm_chunks = []
+        self._pcm_cum = [0]
+        self._pcm_len = 0
+        self._pcm_done = False
+        self._pcm_overflow = False
+        self._pcm_error = False
+        th = threading.Thread(target=self._decoder_loop, args=(pgen, ffmpeg, path), daemon=True)
+        self._dec_thread = th
+        th.start()
+        return old_dec
+
+    def _decoder_loop(self, pgen, ffmpeg, path):
+        proc = None
+        try:
+            cmd = [
+                ffmpeg, "-v", "error", "-i", path, "-vn",
+                "-f", "s16le", "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE), "pipe:1",
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=DECODE_CHUNK * 2,
+                creationflags=NO_WINDOW,
+            )
+            with self._lock:
+                if self._closed or pgen != self._pcm_gen:
+                    self._kill_proc_async(proc)
+                    return
+                self._dec_proc = proc
+
+            while True:
+                chunk = proc.stdout.read(DECODE_CHUNK)
+                if not chunk:
+                    with self._cond:
+                        if pgen == self._pcm_gen:
+                            self._pcm_done = True
+                            self._cond.notify_all()
+                    break
+                with self._cond:
+                    if self._closed or pgen != self._pcm_gen:
+                        break
+                    # Align chunk length down? Keep exact bytes; feeder handles alignment
+                    new_len = self._pcm_len + len(chunk)
+                    if new_len > MAX_RAM_PCM:
+                        self._pcm_overflow = True
+                        self._pcm_chunks = []
+                        self._pcm_cum = [0]
+                        self._pcm_len = 0
+                        self._cond.notify_all()
+                        break
+                    self._pcm_chunks.append(chunk)
+                    self._pcm_len = new_len
+                    self._pcm_cum.append(new_len)
+                    self._cond.notify_all()
+        except Exception:
+            with self._cond:
+                if pgen == self._pcm_gen:
+                    self._pcm_error = True
+                    self._cond.notify_all()
+        finally:
+            self._cleanup_proc(proc)
+            with self._lock:
+                if self._dec_proc is proc:
+                    self._dec_proc = None
+
+    def _open_handle_locked(self):
+        if self._handle:
+            return True
+        if not _winmm:
+            return False
+        h = wintypes.HANDLE()
+        wf = WAVEFORMATEX(
+            WAVE_FORMAT_PCM,
+            CHANNELS,
+            SAMPLE_RATE,
+            BYTES_PER_SEC,
+            CHANNELS * BYTES_PER_SAMPLE,
+            BYTES_PER_SAMPLE * 8,
+            0,
+        )
+        if _winmm.waveOutOpen(ctypes.byref(h), WAVE_MAPPER, ctypes.byref(wf), 0, 0, 0) != 0:
+            return False
+        self._handle = h
+        self._apply_volume_locked()
+        return True
+
+    def _drain_slots(self, h, slots):
+        for slot in slots:
+            if slot[2]:
+                try:
+                    _winmm.waveOutUnprepareHeader(h, ctypes.byref(slot[1]), ctypes.sizeof(slot[1]))
+                except Exception:
+                    pass
+                slot[2] = False
+
+    def _submit_pcm(self, h, slots, idx, gen, data):
+        n = len(data) & ~3
+        if n <= 0:
+            return idx, True
+        slot = slots[idx]
+        buf, hdr, in_use = slot
+        if in_use:
+            while not (hdr.dwFlags & WHDR_DONE):
+                with self._lock:
+                    if self._closed or gen != self._play_gen:
+                        return idx, False
+                time.sleep(0.005)
+            _winmm.waveOutUnprepareHeader(h, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            slot[2] = False
+
+        ctypes.memmove(buf, data, n)
+        hdr.lpData = ctypes.cast(buf, ctypes.c_void_p)
+        hdr.dwBufferLength = n
+        hdr.dwFlags = 0
+        hdr.dwLoops = 0
+        if _winmm.waveOutPrepareHeader(h, ctypes.byref(hdr), ctypes.sizeof(hdr)) != 0:
+            return idx, False
+        if _winmm.waveOutWrite(h, ctypes.byref(hdr), ctypes.sizeof(hdr)) != 0:
+            _winmm.waveOutUnprepareHeader(h, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            return idx, False
+        slot[2] = True
+        return (idx + 1) % NUM_SLOTS, True
+
+    def _wait_slots_done(self, slots, gen):
+        while True:
+            with self._lock:
+                if self._closed or gen != self._play_gen:
+                    return False
+            if not any(s[2] and not (s[1].dwFlags & WHDR_DONE) for s in slots):
+                return True
+            time.sleep(0.015)
+
+    def _read_ram_slice(self, gen, pgen, byte_off):
+        """Read up to BUF_SIZE aligned bytes from RAM cache, waiting if decoder is behind."""
+        while True:
+            with self._cond:
+                if self._closed or gen != self._play_gen:
+                    return b"", "cancel"
+                if pgen != self._pcm_gen or self._pcm_overflow or self._pcm_error:
+                    return b"", "overflow"
+                if byte_off < self._pcm_len:
+                    ci = bisect.bisect_right(self._pcm_cum, byte_off) - 1
+                    inner = byte_off - self._pcm_cum[ci]
+                    pieces = []
+                    need = BUF_SIZE
+                    while ci < len(self._pcm_chunks) and need > 0:
+                        chunk = self._pcm_chunks[ci]
+                        avail = chunk[inner:inner + need] if inner else chunk[:need]
+                        if avail:
+                            pieces.append(avail)
+                            need -= len(avail)
+                        ci += 1
+                        inner = 0
+                    data = b"".join(pieces)
+                    return data, "ok"
+                if self._pcm_done:
+                    return b"", "eof"
+                self._cond.wait(timeout=0.05)
+
+    def _feeder_loop(self):
+        slots = []
+        for _ in range(NUM_SLOTS):
+            buf = ctypes.create_string_buffer(BUF_SIZE)
+            hdr = WAVEHDR(ctypes.cast(buf, ctypes.c_void_p), 0, 0, 0, 0, 0, None, 0)
+            slots.append([buf, hdr, False])
+
+        try:
+            while True:
+                with self._cond:
+                    while not self._closed and not self._cmd_pending:
+                        self._cond.wait(timeout=0.2)
+                    if self._closed:
+                        break
+                    self._cmd_pending = False
+                    gen = self._play_gen
+                    mode = self._mode
+                    path = self.path
+                    pgen = self._pcm_gen
+                    byte_off = self._seek_byte
+                    start_sec = self._base_pos
+                    start_paused = self._start_paused
+                    if not mode or not path:
+                        if self._handle:
+                            try:
+                                _winmm.waveOutReset(self._handle)
+                            except Exception:
+                                pass
+                            self._drain_slots(self._handle, slots)
+                        continue
+                    if not self._open_handle_locked():
+                        self._playing = False
+                        self._paused = False
+                        continue
+                    h = self._handle
+                    self._apply_volume_locked()
+
+                try:
+                    _winmm.waveOutReset(h)
+                except Exception:
+                    pass
+                self._drain_slots(h, slots)
+
+                if start_paused:
+                    _winmm.waveOutPause(h)
+                else:
+                    _winmm.waveOutRestart(h)
+
+                idx = 0
+                ended_naturally = False
+                if mode == "ram":
+                    while True:
+                        data, status = self._read_ram_slice(gen, pgen, byte_off)
+                        if status == "ok":
+                            if len(data) < 4:
+                                byte_off += len(data)
+                                continue
+                            usable = len(data) & ~3
+                            idx, ok = self._submit_pcm(h, slots, idx, gen, data[:usable])
+                            if not ok:
+                                break
+                            byte_off += usable
+                        elif status == "overflow":
+                            # Seamless fallback to streaming from current position
+                            with self._lock:
+                                if gen == self._play_gen and not self._closed:
+                                    self._mode = "stream"
+                                    self._base_pos = byte_off / BYTES_PER_SEC
+                                    self._last_pos = self._base_pos
+                                    self._seek_byte = byte_off
+                                    self._start_paused = self._paused
+                                    self._cmd_pending = True
+                            break
+                        elif status == "eof":
+                            if self._wait_slots_done(slots, gen):
+                                ended_naturally = True
+                            break
+                        else:
+                            break
+                else:
+                    ffmpeg = self._ffmpeg_getter()
+                    if not ffmpeg:
+                        with self._lock:
+                            if gen == self._play_gen:
+                                self._playing = False
+                                self._paused = False
+                        continue
+                    proc = None
+                    try:
+                        cmd = [ffmpeg, "-v", "error"]
+                        if start_sec > 0.01:
+                            cmd += ["-ss", f"{start_sec:.3f}"]
+                        cmd += [
+                            "-i", path, "-vn", "-f", "s16le",
+                            "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE), "pipe:1",
+                        ]
+                        proc = subprocess.Popen(
+                            cmd,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            bufsize=BUF_SIZE * 2,
+                            creationflags=NO_WINDOW,
+                        )
+                        with self._lock:
+                            if self._closed or gen != self._play_gen:
+                                self._kill_proc_async(proc)
+                                proc = None
+                            else:
+                                self._str_proc = proc
+                        if proc:
+                            while True:
+                                with self._lock:
+                                    if self._closed or gen != self._play_gen:
+                                        break
+                                chunk = proc.stdout.read(BUF_SIZE)
+                                if not chunk:
+                                    if self._wait_slots_done(slots, gen):
+                                        ended_naturally = True
+                                    break
+                                idx, ok = self._submit_pcm(h, slots, idx, gen, chunk)
+                                if not ok:
+                                    break
+                    except Exception:
+                        pass
+                    finally:
+                        self._cleanup_proc(proc)
+                        with self._lock:
+                            if self._str_proc is proc:
+                                self._str_proc = None
+
+                if ended_naturally:
+                    try:
+                        _winmm.waveOutReset(h)
+                    except Exception:
+                        pass
+                    self._drain_slots(h, slots)
+                    fire = False
+                    with self._lock:
+                        if gen == self._play_gen and not self._closed:
+                            self._playing = False
+                            self._paused = False
+                            if self.duration:
+                                self._last_pos = self.duration
+                            fire = True
+                    if fire and self._on_ended:
+                        try:
+                            self._on_ended()
+                        except Exception:
+                            pass
+        finally:
+            with self._lock:
+                h = self._handle
+                self._handle = None
+            if h:
+                try:
+                    _winmm.waveOutReset(h)
+                except Exception:
+                    pass
+                self._drain_slots(h, slots)
+                try:
+                    _winmm.waveOutClose(h)
+                except Exception:
+                    pass
 
     def play(self, path, duration=None, start_sec=0.0, start_paused=False):
         ffmpeg = self._ffmpeg_getter()
@@ -188,200 +549,136 @@ class AudioEngine:
         if duration and duration > 0:
             start_sec = min(start_sec, max(0.0, float(duration) - 0.1))
 
-        with self._ctl_lock:
-            self._stop_current_unlocked()
-            gen = self._gen
+        old_dec = None
+        old_str = None
+        h = None
+        with self._cond:
+            self._play_gen += 1
+            old_str = self._str_proc
+            self._str_proc = None
             self.path = path
             self.duration = float(duration) if duration else None
-            with self._state_lock:
-                self._base_pos = start_sec
-                self._last_pos = start_sec
-                self._playing = True
-                self._paused = bool(start_paused)
-            th = threading.Thread(
-                target=self._run_worker,
-                args=(gen, ffmpeg, path, start_sec, bool(start_paused)),
-                daemon=True,
+            self._base_pos = start_sec
+            self._last_pos = start_sec
+            self._seek_byte = int(start_sec * BYTES_PER_SEC) & ~3
+            self._start_paused = bool(start_paused)
+            self._playing = True
+            self._paused = bool(start_paused)
+            self._cmd_pending = True
+
+            can_reuse_ram = (
+                path == self._pcm_path
+                and not self._pcm_overflow
+                and not self._pcm_error
             )
-            self._worker = th
-            th.start()
+            if can_reuse_ram:
+                self._mode = "ram"
+            elif duration is None or float(duration) <= RAM_MAX_SEC:
+                self._mode = "ram"
+                old_dec = self._start_decoder_locked(path, ffmpeg)
+            else:
+                self._mode = "stream"
+                old_dec = self._clear_cache_locked()
+
+            h = self._handle
+            self._ensure_feeder_locked()
+            self._cond.notify_all()
+
+        self._kill_proc_async(old_str)
+        self._kill_proc_async(old_dec)
+        if _winmm and h:
+            try:
+                _winmm.waveOutReset(h)
+            except Exception:
+                pass
         return True
 
-    def _run_worker(self, gen, ffmpeg, path, start_sec, start_paused):
-        proc = None
-        h = wintypes.HANDLE()
-        opened = False
-        slots = []
-        ended_naturally = False
-        try:
-            cmd = [ffmpeg, "-v", "error"]
-            if start_sec > 0.01:
-                cmd += ["-ss", f"{start_sec:.3f}"]
-            cmd += ["-i", path, "-vn", "-f", "s16le", "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE), "pipe:1"]
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=BUF_SIZE * 2,
-                creationflags=NO_WINDOW,
-            )
-            with self._state_lock:
-                if gen != self._gen:
-                    proc.kill()
-                    return
-                self._proc = proc
+    def stop(self):
+        with self._cond:
+            self._play_gen += 1
+            old_str = self._str_proc
+            self._str_proc = None
+            old_dec = self._clear_cache_locked()
+            self._mode = None
+            self._playing = False
+            self._paused = False
+            self._base_pos = 0.0
+            self._last_pos = 0.0
+            self._seek_byte = 0
+            self._cmd_pending = True
+            h = self._handle
+            self._cond.notify_all()
 
-            wf = WAVEFORMATEX(
-                WAVE_FORMAT_PCM,
-                CHANNELS,
-                SAMPLE_RATE,
-                BYTES_PER_SEC,
-                CHANNELS * BYTES_PER_SAMPLE,
-                BYTES_PER_SAMPLE * 8,
-                0,
-            )
-            rc = _winmm.waveOutOpen(ctypes.byref(h), WAVE_MAPPER, ctypes.byref(wf), 0, 0, 0)
-            if rc != 0:
-                return
-            opened = True
-            with self._state_lock:
-                if gen != self._gen:
-                    return
-                self._handle = h
-                self._apply_volume_locked()
-                if start_paused:
-                    _winmm.waveOutPause(h)
+        self._kill_proc_async(old_str)
+        self._kill_proc_async(old_dec)
+        if _winmm and h:
+            try:
+                _winmm.waveOutReset(h)
+            except Exception:
+                pass
 
-            for _ in range(NUM_SLOTS):
-                buf = ctypes.create_string_buffer(BUF_SIZE)
-                hdr = WAVEHDR(ctypes.cast(buf, ctypes.c_void_p), 0, 0, 0, 0, 0, None, 0)
-                slots.append([buf, hdr, False])  # [buffer, WAVEHDR, in_use]
-
-            idx = 0
-            eof = False
-            while gen == self._gen and not eof:
-                slot = slots[idx]
-                buf, hdr, in_use = slot
-                if in_use:
-                    while gen == self._gen and not (hdr.dwFlags & WHDR_DONE):
-                        time.sleep(0.01)
-                    if gen != self._gen:
-                        break
-                    _winmm.waveOutUnprepareHeader(h, ctypes.byref(hdr), ctypes.sizeof(hdr))
-                    slot[2] = False
-
-                chunk = proc.stdout.read(BUF_SIZE)
-                if not chunk:
-                    eof = True
-                    break
-                if gen != self._gen:
-                    break
-                n = len(chunk)
-                ctypes.memmove(buf, chunk, n)
-                hdr.lpData = ctypes.cast(buf, ctypes.c_void_p)
-                hdr.dwBufferLength = n
-                hdr.dwFlags = 0
-                hdr.dwLoops = 0
-                if _winmm.waveOutPrepareHeader(h, ctypes.byref(hdr), ctypes.sizeof(hdr)) != 0:
-                    break
-                if _winmm.waveOutWrite(h, ctypes.byref(hdr), ctypes.sizeof(hdr)) != 0:
-                    _winmm.waveOutUnprepareHeader(h, ctypes.byref(hdr), ctypes.sizeof(hdr))
-                    break
-                slot[2] = True
-                idx = (idx + 1) % NUM_SLOTS
-
-            if eof and gen == self._gen:
-                while gen == self._gen:
-                    pending = any(s[2] and not (s[1].dwFlags & WHDR_DONE) for s in slots)
-                    if not pending:
-                        break
-                    time.sleep(0.02)
-                if gen == self._gen:
-                    ended_naturally = True
-        except Exception:
-            pass
-        finally:
-            if opened:
-                try:
-                    _winmm.waveOutReset(h)
-                except Exception:
-                    pass
-                for _, hdr, in_use in slots:
-                    if in_use:
-                        try:
-                            _winmm.waveOutUnprepareHeader(h, ctypes.byref(hdr), ctypes.sizeof(hdr))
-                        except Exception:
-                            pass
-                try:
-                    _winmm.waveOutClose(h)
-                except Exception:
-                    pass
-            if proc:
-                try:
-                    if proc.poll() is None:
-                        proc.kill()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    pass
-                try:
-                    if proc.stdout:
-                        proc.stdout.close()
-                except Exception:
-                    pass
-            with self._state_lock:
-                if self._handle is h:
-                    self._handle = None
-                if self._proc is proc:
-                    self._proc = None
-                if gen == self._gen:
-                    self._playing = False
-                    self._paused = False
-                    if ended_naturally and self.duration:
-                        self._last_pos = self.duration
-            if ended_naturally and gen == self._gen and self._on_ended:
-                try:
-                    self._on_ended()
-                except Exception:
-                    pass
+    def close(self):
+        self.stop()
+        with self._cond:
+            self._closed = True
+            feeder = self._feeder
+            dec_th = self._dec_thread
+            self._cond.notify_all()
+        if feeder and feeder.is_alive() and feeder is not threading.current_thread():
+            feeder.join(timeout=2.0)
+        if dec_th and dec_th.is_alive() and dec_th is not threading.current_thread():
+            dec_th.join(timeout=2.0)
 
     def pause(self):
-        with self._state_lock:
+        with self._lock:
             if _winmm and self._handle and self._playing and not self._paused:
                 _winmm.waveOutPause(self._handle)
                 self._paused = True
+            elif self._playing and not self._paused:
+                self._paused = True
+                self._start_paused = True
 
     def resume(self):
-        with self._state_lock:
+        with self._lock:
             if _winmm and self._handle and self._playing and self._paused:
                 _winmm.waveOutRestart(self._handle)
                 self._paused = False
+            elif self._playing and self._paused:
+                self._paused = False
+                self._start_paused = False
 
     def toggle_pause(self):
-        with self._state_lock:
-            if not _winmm or not self._handle or not self._playing:
+        with self._lock:
+            if not self._playing:
                 return self._paused
-            if self._paused:
-                _winmm.waveOutRestart(self._handle)
-                self._paused = False
-            else:
-                _winmm.waveOutPause(self._handle)
-                self._paused = True
+            new_paused = not self._paused
+            self._paused = new_paused
+            self._start_paused = new_paused
+            if _winmm and self._handle:
+                if new_paused:
+                    _winmm.waveOutPause(self._handle)
+                else:
+                    _winmm.waveOutRestart(self._handle)
             return self._paused
 
     def seek(self, sec):
-        if not self.path:
-            return
-        with self._state_lock:
+        with self._lock:
+            if not self.path:
+                return
+            path = self.path
+            dur = self.duration
             was_paused = self._paused
         target = max(0.0, float(sec))
-        if self.duration:
-            target = min(target, max(0.0, self.duration - 0.1))
-        self.play(self.path, duration=self.duration, start_sec=target, start_paused=was_paused)
+        if dur:
+            target = min(target, max(0.0, dur - 0.1))
+        self.play(path, duration=dur, start_sec=target, start_paused=was_paused)
 
     def get_position(self):
-        with self._state_lock:
-            if not _winmm or not self._handle or not self._playing:
+        with self._lock:
+            if not self._playing:
                 return self._last_pos
+            if self._cmd_pending or not _winmm or not self._handle:
+                return self._base_pos
             mm = MMTIME(TIME_BYTES, 0)
             rc = _winmm.waveOutGetPosition(self._handle, ctypes.byref(mm), ctypes.sizeof(mm))
             if rc == 0 and mm.wType == TIME_BYTES:
@@ -582,6 +879,20 @@ select.btn {{ padding:5px 8px; outline:none; }}
 ::-webkit-scrollbar {{ width:8px; }}
 ::-webkit-scrollbar-track {{ background:transparent; }}
 ::-webkit-scrollbar-thumb {{ background:#383844; border-radius:4px; }}
+#main:fullscreen #stage, #main:-webkit-full-screen #stage {{ position:absolute; inset:0; }}
+#main:fullscreen #topbar, #main:-webkit-full-screen #topbar {{
+  position:absolute; top:0; left:0; right:0;
+  background:linear-gradient(to bottom, rgba(12,12,16,0.88) 0%, rgba(12,12,16,0.45) 70%, transparent 100%);
+  border-bottom:0; padding:14px 20px 26px; transition:opacity .25s ease;
+}}
+#main:fullscreen #controls, #main:-webkit-full-screen #controls {{
+  position:absolute; bottom:0; left:0; right:0;
+  background:linear-gradient(to top, rgba(12,12,16,0.92) 0%, rgba(12,12,16,0.55) 72%, transparent 100%);
+  border-top:0; padding:24px 20px 14px; transition:opacity .25s ease;
+}}
+#main:fullscreen #btnSide, #main:-webkit-full-screen #btnSide {{ display:none; }}
+#main.fs-idle #topbar, #main.fs-idle #controls {{ opacity:0; pointer-events:none; }}
+#main.fs-idle, #main.fs-idle video {{ cursor:none; }}
 </style>
 </head>
 <body>
@@ -656,6 +967,9 @@ select.btn {{ padding:5px 8px; outline:none; }}
 const CFG = {cfg};
 const T = encodeURIComponent(CFG.token);
 const S = CFG.s;
+const mainEl = document.getElementById('main');
+const topbar = document.getElementById('topbar');
+const controls = document.getElementById('controls');
 const v = document.getElementById('v');
 const seek = document.getElementById('seek');
 const vol = document.getElementById('vol');
@@ -696,6 +1010,34 @@ let autoNext = true;
 let subsOn = false;
 let seeking = false;
 let lastKnownDur = 0;
+let fsTimer = null;
+let overUi = false;
+let lastMX = -1, lastMY = -1;
+let clickTimer = null;
+
+function wakeFs() {{
+  mainEl.classList.remove('fs-idle');
+  if (fsTimer) {{ clearTimeout(fsTimer); fsTimer = null; }}
+  if (document.fullscreenElement && !v.paused && !overUi) {{
+    fsTimer = setTimeout(() => mainEl.classList.add('fs-idle'), 2200);
+  }}
+}}
+topbar.addEventListener('mouseenter', () => {{ overUi = true; wakeFs(); }});
+topbar.addEventListener('mouseleave', () => {{ overUi = false; wakeFs(); }});
+controls.addEventListener('mouseenter', () => {{ overUi = true; wakeFs(); }});
+controls.addEventListener('mouseleave', () => {{ overUi = false; wakeFs(); }});
+mainEl.addEventListener('mousemove', e => {{
+  if (e.clientX !== lastMX || e.clientY !== lastMY) {{
+    lastMX = e.clientX; lastMY = e.clientY;
+    wakeFs();
+  }}
+}});
+['mousedown', 'keydown', 'touchstart'].forEach(ev => mainEl.addEventListener(ev, wakeFs, {{ passive: true }}));
+document.addEventListener('fullscreenchange', () => {{
+  if (fsTimer) {{ clearTimeout(fsTimer); fsTimer = null; }}
+  mainEl.classList.remove('fs-idle');
+  if (document.fullscreenElement) wakeFs();
+}});
 
 btnAuto.classList.toggle('active', autoNext);
 
@@ -840,8 +1182,8 @@ function step(delta) {{
   playId(items[next].id);
 }}
 
-v.addEventListener('play', () => {{ btnPlay.textContent = '⏸'; fetch(`/api/playing?token=${{T}}`, {{ method: 'POST' }}).catch(() => {{}}); }});
-v.addEventListener('pause', () => {{ btnPlay.textContent = '▶'; }});
+v.addEventListener('play', () => {{ btnPlay.textContent = '⏸'; fetch(`/api/playing?token=${{T}}`, {{ method: 'POST' }}).catch(() => {{}}); wakeFs(); }});
+v.addEventListener('pause', () => {{ btnPlay.textContent = '▶'; if (fsTimer) {{ clearTimeout(fsTimer); fsTimer = null; }} mainEl.classList.remove('fs-idle'); }});
 v.addEventListener('ended', () => {{ if (autoNext && items.length > 1) step(1); }});
 v.addEventListener('timeupdate', () => {{
   const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : lastKnownDur;
@@ -873,7 +1215,11 @@ vol.addEventListener('input', () => {{
   v.muted = v.volume === 0;
   btnMute.textContent = v.muted ? '🔇' : '🔊';
 }});
-seek.addEventListener('input', () => {{ seeking = true; }});
+seek.addEventListener('input', () => {{
+  seeking = true;
+  const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : lastKnownDur;
+  if (dur > 0) tCur.textContent = fmtTime((seek.value / 1000) * dur);
+}});
 seek.addEventListener('change', () => {{
   const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : lastKnownDur;
   if (dur > 0) v.currentTime = (seek.value / 1000) * dur;
@@ -899,7 +1245,14 @@ function toggleFs() {{
   else document.getElementById('main').requestFullscreen().catch(() => {{}});
 }}
 document.getElementById('btnFs').addEventListener('click', toggleFs);
-v.addEventListener('dblclick', toggleFs);
+v.addEventListener('click', () => {{
+  if (clickTimer) return;
+  clickTimer = setTimeout(() => {{ clickTimer = null; v.paused ? v.play() : v.pause(); }}, 200);
+}});
+v.addEventListener('dblclick', () => {{
+  if (clickTimer) {{ clearTimeout(clickTimer); clickTimer = null; }}
+  toggleFs();
+}});
 document.getElementById('btnFolder').addEventListener('click', () => curId && fetch(`/api/show_folder/${{curId}}?token=${{T}}`, {{ method: 'POST' }}));
 document.getElementById('btnExt').addEventListener('click', () => curId && fetch(`/api/open_external/${{curId}}?token=${{T}}`, {{ method: 'POST' }}));
 document.getElementById('errExt').addEventListener('click', () => curId && fetch(`/api/open_external/${{curId}}?token=${{T}}`, {{ method: 'POST' }}));

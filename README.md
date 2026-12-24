@@ -28,8 +28,10 @@
 - 🎵 **Тільки аудіо**: MP3 (до 320 kbps), M4A, OPUS, FLAC, WAV
 - 📚 **Вбудована бібліотека**: усе завантажене потрапляє туди автоматично, можна додати й просканувати будь-яку папку; обкладинки, пошук, фільтри (Усі / Відео / Аудіо), сортування, безпечне видалення у Кошик
 - ▶️ **Вбудований плеєр**:
-  - **Відео** — окреме темне вікно плеєра (4K/60fps, перемотка, швидкість 0.5x–2x, субтитри, PiP, повний екран, плейлист, гарячі клавіші `Space`, `←/→`, `J/L`, `M`, `F`, `N/P`, автоконвертація MKV на льоту)
-  - **Аудіо** — компактний міні-плеєр прямо внизу програми (MP3/M4A/OPUS/FLAC/WAV із перемоткою й гучністю, грає навіть під час завантажень і перемикання вкладок)
+  - **Відео** — окреме темне вікно плеєра (справжній повний екран на весь екран із автоприховуванням панелей і курсора, перемотка, швидкість 0.5x–2x, субтитри, PiP, плейлист, гарячі клавіші `Space`, `←/→`, `J/L`, `M`, `F`, `N/P`, автоконвертація MKV на льоту)
+  - **Аудіо** — компактний міні-плеєр прямо внизу програми (MP3/M4A/OPUS/FLAC/WAV із миттєвою перемоткою з кешу й гучністю, грає навіть під час завантажень і перемикання вкладок)
+- ⚡ **Швидкий старт**: фонове завантаження рушія, миттєве YouTube-прев'ю та кешування метаданих перед завантаженням (4 паралельні потоки)
+- ⌨️ **Гарячі клавіші на будь-якій розкладці** (зокрема українській): `Ctrl+V/C/X/A/Z`, `Space` (play/pause), `Ctrl+1/2` (вкладки), `Ctrl+F` (пошук)
 - 🌍 **6 мов інтерфейсу** (визначається автоматично): Українська, English, Polski, Deutsch, Español, Français
 - 📋 **Автовставка** та **кілька посилань одразу** (через пробіл)
 - 🖼️ **Прев'ю**: обкладинка, назва, канал, тривалість і максимальна якість
@@ -92,7 +94,8 @@ python yt_downloader.py        # запустити без збірки
 
 **YT Downloader** is a simple Windows app to download YouTube videos (up to 4K/8K) or audio (MP3/M4A/OPUS/FLAC/WAV) by link — with a built-in media library and player.
 - **Built-in Library**: automatically tracks all downloaded files + scan any folder; thumbnails, search, filters (All / Video / Audio), sorting, and safe Recycle Bin removal.
-- **Built-in Player**: dark HTML5 video/audio player window (seek, speed 0.5x–2x, subtitles, PiP, fullscreen, playlist sidebar, keyboard shortcuts, automatic MKV remux fallback) plus an inline audio mini-player right inside the app that keeps playing across tabs.
+- **Built-in Player**: dark HTML5 video/audio player window (edge-to-edge fullscreen with auto-hiding controls & cursor, seek, speed 0.5x–2x, subtitles, PiP, playlist sidebar, keyboard shortcuts, automatic MKV remux fallback) plus an inline audio mini-player right inside the app with instant RAM-cached seeking that keeps playing across tabs.
+- **Fast & Responsive**: lazy background yt-dlp loading, instant YouTube oEmbed previews, prefetch metadata caching (4 concurrent fragments), and layout-independent keyboard shortcuts (`Ctrl+V/C/X/A/Z`, `Space`, `Ctrl+1/2`, `Ctrl+F`).
 - **6 UI languages** (auto-detected): Ukrainian, English, Polish, German, Spanish, French.
 - Supports multiple links at once, playlists, embedded thumbnails/metadata/subtitles, friendly error messages, self-updating yt-dlp, and app update notices.
 - Grab `YT-Downloader.exe` from [Releases](../../releases/latest). **FFmpeg** is required for audio conversion, inline audio playback, merging streams, thumbnails, and quality >720p; **Deno** is needed for all YouTube formats. Both can be installed via the in-app button (`winget`).
