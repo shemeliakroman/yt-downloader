@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <b>Проста програма для Windows: відео та музика з YouTube в один клік.</b><br>
-  Встав посилання → обери якість → «Скачати». Все.
+  <b>Проста програма для Windows: відео та музика з YouTube в один клік + вбудована бібліотека й плеєр.</b><br>
+  Встав посилання → обери якість → «Скачати» → дивись або слухай прямо в програмі.
 </p>
 
 <p align="center">
@@ -17,21 +17,27 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" width="520" alt="screenshot">
+  <img src="docs/screenshot.png" width="46%" alt="download tab">
+  &nbsp;
+  <img src="docs/library.png" width="46%" alt="library tab">
 </p>
 
 ## ✨ Можливості
 
 - 🎬 **Відео до 4K / 8K**: MP4, MKV, WEBM
 - 🎵 **Тільки аудіо**: MP3 (до 320 kbps), M4A, OPUS, FLAC, WAV
+- 📚 **Вбудована бібліотека**: усе завантажене потрапляє туди автоматично, можна додати й просканувати будь-яку папку; обкладинки, пошук, фільтри (Усі / Відео / Аудіо), сортування, безпечне видалення у Кошик
+- ▶️ **Вбудований плеєр**:
+  - **Відео** — окреме темне вікно плеєра (4K/60fps, перемотка, швидкість 0.5x–2x, субтитри, PiP, повний екран, плейлист, гарячі клавіші `Space`, `←/→`, `J/L`, `M`, `F`, `N/P`, автоконвертація MKV на льоту)
+  - **Аудіо** — компактний міні-плеєр прямо внизу програми (MP3/M4A/OPUS/FLAC/WAV із перемоткою й гучністю, грає навіть під час завантажень і перемикання вкладок)
 - 🌍 **6 мов інтерфейсу** (визначається автоматично): Українська, English, Polski, Deutsch, Español, Français
 - 📋 **Автовставка** та **кілька посилань одразу** (через пробіл)
 - 🖼️ **Прев'ю**: обкладинка, назва, канал, тривалість і максимальна якість
-- 📚 **Плейлисти**: окрема папка, файли пронумеровані, чесний звіт при часткових помилках
+- 📂 **Плейлисти**: окрема папка, файли пронумеровані, чесний звіт при часткових помилках
 - 🏷️ Вшиває **обкладинку, теги й субтитри**
 - 📺 **Режим сумісності** (H.264): грає на будь-якому телевізорі чи телефоні
 - ⏸️ Кнопка «Стоп» безпечно прибирає лише недокачані `.part`-файли
-- 🔔 Сповіщення про завершення (звук, підсвітка вікна і кнопка «Показати у папці»)
+- 🔔 Сповіщення про завершення (звук, підсвітка вікна і кнопки «Відтворити» / «Показати у папці»)
 - 💬 Зрозумілі повідомлення про помилки
 - 🔄 **Автооновлення** рушія завантаження (yt-dlp) і сповіщення про нові версії програми
 - 💾 Запам'ятовує всі налаштування
@@ -41,7 +47,7 @@
 1. Завантаж **`YT-Downloader.exe`** з [останнього релізу](../../releases/latest).
 2. Запусти його. Встановлювати нічого не треба.
 3. Залежності для повної роботи:
-   - **FFmpeg** — потрібен для конвертації аудіо (MP3, M4A, OPUS, FLAC, WAV), зшивання відео й аудіо та якості понад 720p. Без нього режим «Аудіо» заблоковано, а відео качається готовим файлом до ~720p.
+   - **FFmpeg** — потрібен для конвертації аудіо (MP3, M4A, OPUS, FLAC, WAV), вбудованого аудіоплеєра, зшивання відео й аудіо, генерації обкладинок та якості понад 720p. Без нього режим «Аудіо» заблоковано, а відео качається готовим файлом до ~720p.
    - **Deno** — потрібен YouTube, щоб віддавати всі формати й високу якість.
    Якщо чогось немає, внизу вікна з'явиться кнопка **«Встановити»** (через `winget`), або постав вручну:
    ```powershell
@@ -84,10 +90,12 @@ python yt_downloader.py        # запустити без збірки
 <details>
 <summary>🇬🇧 English</summary>
 
-**YT Downloader** is a simple Windows app to download YouTube videos (up to 4K/8K) or audio (MP3/M4A/OPUS/FLAC/WAV) by link.
+**YT Downloader** is a simple Windows app to download YouTube videos (up to 4K/8K) or audio (MP3/M4A/OPUS/FLAC/WAV) by link — with a built-in media library and player.
+- **Built-in Library**: automatically tracks all downloaded files + scan any folder; thumbnails, search, filters (All / Video / Audio), sorting, and safe Recycle Bin removal.
+- **Built-in Player**: dark HTML5 video/audio player window (seek, speed 0.5x–2x, subtitles, PiP, fullscreen, playlist sidebar, keyboard shortcuts, automatic MKV remux fallback) plus an inline audio mini-player right inside the app that keeps playing across tabs.
 - **6 UI languages** (auto-detected): Ukrainian, English, Polish, German, Spanish, French.
 - Supports multiple links at once, playlists, embedded thumbnails/metadata/subtitles, friendly error messages, self-updating yt-dlp, and app update notices.
-- Grab `YT-Downloader.exe` from [Releases](../../releases/latest). **FFmpeg** is required for audio conversion, merging streams, and quality >720p; **Deno** is needed for all YouTube formats. Both can be installed via the in-app button (`winget`).
+- Grab `YT-Downloader.exe` from [Releases](../../releases/latest). **FFmpeg** is required for audio conversion, inline audio playback, merging streams, thumbnails, and quality >720p; **Deno** is needed for all YouTube formats. Both can be installed via the in-app button (`winget`).
 - Like the app? You can support the author on [Ko-fi](https://ko-fi.com/romashka12).
 - For personal use only — please respect YouTube's Terms of Service and copyright.
 
